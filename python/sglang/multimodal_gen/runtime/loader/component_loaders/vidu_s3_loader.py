@@ -20,38 +20,75 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 )
 
 
-def realtime_pipeline_enabled() -> bool:
-    """Two-GPU stage pipeline: rank 0 runs the backbone, rank 1 the refiner/decoder.
+def realtime_pipeline_layout(world_size: int | None = None):
+    """Stage pipeline for realtime Avatar Mini, or None when it is off.
 
-    Each model then runs whole on its own GPU instead of split across the pair.
+    VIDU_RT_PIPELINE=1 splits the replica's GPUs by stage: the first
+    VIDU_RT_BACKBONE_GPUS ranks (default 1, context-parallel when more) run the
+    audio encoders and the backbone, the remaining ranks take the refiner
+    windows in turn, and one rank runs the causal VAE decoder: the last one, or
+    rank 0 with VIDU_RT_DECODE=rank0. Returns (backbone_ranks, refiner_ranks,
+    decode_rank) as replica ranks.
     """
     import os
 
-    return (
-        os.environ.get("VIDU_RT_PIPELINE") == "1"
-        and get_replica_group().world_size == 2
-    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    if os.environ.get("VIDU_RT_PIPELINE") != "1" or not (
+        get_global_server_args().model_variant or ""
+    ).endswith("-mini"):
+        return None
+    n = get_replica_group().world_size if world_size is None else world_size
+    backbone = int(os.environ.get("VIDU_RT_BACKBONE_GPUS", "1"))
+    if n < 2 or not 1 <= backbone < n:
+        return None
+    decode = 0 if os.environ.get("VIDU_RT_DECODE") == "rank0" else n - 1
+    return tuple(range(backbone)), tuple(range(backbone, n)), decode
 
 
-def realtime_pipeline_lag() -> int:
-    """Chunks between a window's backbone and its frames in the pipeline."""
-    import os
-
-    return 2 if os.environ.get("VIDU_RT_DECODE_RANK0") == "1" else 1
+def realtime_pipeline_enabled() -> bool:
+    return realtime_pipeline_layout() is not None
 
 
-_SELF_GROUP = None
+def realtime_pipeline_lag(world_size: int | None = None) -> int:
+    """Chunks between a window's backbone and the chunk that emits its frames."""
+    layout = realtime_pipeline_layout(world_size)
+    if layout is None:
+        return 0
+    return 2 if layout[2] == 0 else 3
+
+
+_PIPELINE_GROUPS = None
+
+
+def _pipeline_groups():
+    """(this rank's one-rank group, the backbone ranks' group or None).
+
+    Every rank creates every group in the same order, as new_group requires.
+    """
+    global _PIPELINE_GROUPS
+    if _PIPELINE_GROUPS is None:
+        import torch.distributed as dist
+
+        replica = get_replica_group()
+        ranks = list(replica.ranks)
+        singles = [dist.new_group([r]) for r in ranks]
+        backbone_ranks, _, _ = realtime_pipeline_layout()
+        backbone = (
+            dist.new_group([ranks[r] for r in backbone_ranks])
+            if len(backbone_ranks) > 1
+            else None
+        )
+        me = replica.rank_in_group
+        _PIPELINE_GROUPS = (
+            singles[me],
+            backbone if me in backbone_ranks else None,
+        )
+    return _PIPELINE_GROUPS
 
 
 def _self_group():
-    """A one-rank process group, so split encode/decode runs whole on this GPU."""
-    global _SELF_GROUP
-    if _SELF_GROUP is None:
-        import torch.distributed as dist
-
-        groups = [dist.new_group([r]) for r in range(dist.get_world_size())]
-        _SELF_GROUP = groups[dist.get_rank()]
-    return _SELF_GROUP
+    return _pipeline_groups()[0]
 
 
 class ViduS3TransformerLoader(ComponentLoader):
@@ -108,7 +145,12 @@ class ViduS3TransformerLoader(ComponentLoader):
                 get_tp_group() if get_tp_group().world_size > 1 else None
             )
             if realtime_pipeline_enabled():
-                group, kwargs["tp_group"] = None, None
+                # The backbone runs on its own ranks (context-parallel when
+                # several); the refiner runs whole on each refiner rank.
+                kwargs["tp_group"] = None
+                group = (
+                    _pipeline_groups()[1] if component_name == "transformer" else None
+                )
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
         if task == "avatar":

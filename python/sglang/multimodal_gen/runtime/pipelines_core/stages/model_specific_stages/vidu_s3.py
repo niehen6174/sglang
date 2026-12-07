@@ -52,7 +52,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 
 from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
     realtime_pipeline_enabled,
-    realtime_pipeline_lag,
+    realtime_pipeline_layout,
 )
 
 from .vidu_s3_media import (
@@ -251,9 +251,9 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
 
     def _forward_realtime(self, batch):
         if batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION) or (
-            realtime_pipeline_enabled() and get_replica_group().rank_in_group != 0
+            not _on_backbone_rank()
         ):
-            # Pipeline rank 1 receives the DAC tokens with each window.
+            # Refiner ranks receive the DAC tokens with each window.
             return batch
         state = batch.session.get_or_create_state(ViduS3RealtimeState)
         pcm = batch.condition_inputs.get(VIDU_REALTIME_PCM_CONDITION)
@@ -414,6 +414,11 @@ class ViduS3VisualEncodingStage(PipelineStage):
         return batch
 
 
+def _on_backbone_rank() -> bool:
+    layout = realtime_pipeline_layout()
+    return layout is None or get_replica_group().rank_in_group in layout[0]
+
+
 class _ViduS3DenoisingStage(PipelineStage):
     attention_component: str
 
@@ -492,7 +497,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             )
             ViduS3BackboneStage._profiler = None
         if batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION) or (
-            realtime_pipeline_enabled() and get_replica_group().rank_in_group != 0
+            not _on_backbone_rank()
         ):
             for key in ("speech_cond", "head_audio_ref", "head_speech_cond"):
                 extra.pop(key, None)
@@ -635,127 +640,165 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         ]
 
     def _forward_realtime_pipelined(self, batch, marked_video):
-        """Rank 1 refines window k-1 while rank 0 runs backbone k.
+        """One chunk of the stage pipeline (see realtime_pipeline_layout).
 
-        Rank 0 sends each LR window and its DAC tokens to rank 1. By default
-        rank 1 also decodes and returns frames; with VIDU_RT_DECODE_RANK0=1 it
-        returns the HR latent and rank 0 decodes, which balances the two GPUs.
-        Transfers are asynchronous and each result is collected one chunk after
-        it was refined, so a window is emitted two chunks late and two
-        trailing flush chunks emit the last windows.
+        Window j is computed by the backbone in chunk j and sent to refiner
+        rank refiners[j % R] with the LR frame and DAC tail it continues from.
+        That rank refines it in chunk j + 1 and sends the HR latent to the
+        decode rank, which decodes windows in order in chunk j + 2 and sends
+        the frames to rank 0; rank 0 emits them in chunk j + 3 (j + 2 when it
+        decodes itself). All transfers are asynchronous, so a refiner may take
+        longer than one chunk while the others proceed. Trailing flush chunks
+        drain the windows still in flight.
         """
+        backbone_ranks, refiners, decoder = realtime_pipeline_layout()
         group = get_replica_group()
         rank, ranks, comm = group.rank_in_group, group.ranks, group.device_group
         extra = batch.extra
         flush = bool(batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION))
         device = get_local_torch_device()
-        decode_rank0 = realtime_pipeline_lag() == 2
         fast = quality_allows(batch.quality, "lossless")
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         height, width = batch.height, batch.width
+        chunk = batch.block_idx
+        hr = (48, height // 16, width // 16)
+        lr = (48, height // 32, width // 32)
 
-        def result_shape(first):
-            # What rank 1 returns for one window: HR latent or RGB frames.
-            if decode_rank0:
-                return (1, 48, 4 if first else 3, height // 16, width // 16)
-            return (1, 3, 13 if first else 12, height, width)
+        def owner(j):
+            return refiners[j % len(refiners)]
 
-        if rank == 0:
-            if batch.block_idx == 0:
-                self._pipeline0 = {"incoming": [], "outgoing": [], "sent": 0}
-                if decode_rank0:
-                    self.vae.reset_decode_state()
-            state = self._pipeline0
-            for work, _ in state["outgoing"]:
-                work.wait()
-            state["outgoing"] = []
-            if not flush:
-                (window,) = extra.pop("windows")
-                window = window.float().contiguous()
-                audio_ref = extra["audio_ref"].to(device, torch.float32).contiguous()
-                for value in (window, audio_ref):
-                    state["outgoing"].append((dist.isend(value, ranks[1], group=comm), value))
-                state["sent"] += 1
-            frames = torch.empty((1, 3, 0, height, width), dtype=torch.float32, device=device)
-            # A transfer posted last chunk carries rank 1's previous result.
-            ready = None
-            if state["incoming"]:
-                work, value = state["incoming"].pop(0)
-                work.wait()
-                ready = value
-            if ready is not None:
-                frames = (
-                    marked_video(self.vae.decode_chunk(ready, fast=fast))
-                    if decode_rank0
-                    else ready
-                )
-            # Expect rank 1's result for the window it refines this chunk.
-            received = state["sent"] - (0 if flush else 1)
-            expected = state.setdefault("expected", 0)
-            if expected < received:
-                value = torch.empty(result_shape(expected == 0), dtype=torch.float32, device=device)
-                state["incoming"].append((dist.irecv(value, ranks[1], group=comm), value))
-                state["expected"] = expected + 1
-            batch.num_frames = frames.size(2)
-            return OutputBatch(output=frames, fps=24, metrics=batch.metrics)
+        ops, slots = [], []
 
-        extra.pop("windows", None)
-        with self.use_declared_component(
-            component_name="transformer_2", module=self.model
-        ):
-            manager = self._component_residency_manager
-            if manager is not None and not decode_rank0:
-                manager.ensure_ready(
-                    self._declared_component_use(component_name="vae"), module=self.vae
-                )
-            if batch.block_idx == 0:
+        def isend(value, dst):
+            value = value.contiguous()
+            ops.append(dist.P2POp(dist.isend, value, ranks[dst], group=comm))
+            slot = [None, value]
+            slots.append(slot)
+            state["outgoing"].append(slot)
+
+        def irecv(shape, src):
+            value = torch.empty(shape, dtype=torch.float32, device=device)
+            ops.append(dist.P2POp(dist.irecv, value, ranks[src], group=comm))
+            slot = [None, value]
+            slots.append(slot)
+            return slot
+
+        if chunk == 0:
+            self._pipeline = {
+                "outgoing": [],
+                "windows": 0,
+                "inbox": {},
+                "latents": {},
+                "frames": {},
+                "previous": None,
+            }
+            if rank in refiners:
                 self.model.reset()
+                self._pipeline["reference"] = extra.pop("reference_latents")[0].to(
+                    device
+                )
+            if rank == decoder:
                 self.vae.reset_decode_state()
-                self._pipeline = {
-                    "reference": extra.pop("reference_latents")[0].to(device),
-                    "start": 0,
-                    "incoming": None,
-                    "outgoing": [],
-                }
-            state = self._pipeline
-            for work, _ in state["outgoing"]:
+        state = self._pipeline
+        for work, _ in state["outgoing"]:
+            work.wait()
+        state["outgoing"] = []
+        windows_before = state["windows"]
+        if not flush:
+            state["windows"] += 1
+        output = torch.empty((1, 3, 0, height, width), dtype=torch.float32, device=device)
+
+        # Rank 0 sends window `chunk` with the context its refiner continues from.
+        if rank == 0 and not flush:
+            (window,) = extra.pop("windows")
+            window = window.float()
+            audio_ref = extra["audio_ref"].to(device, torch.float32)
+            previous = state["previous"]
+            context = torch.zeros((1, 48, 1, *lr[1:]), device=device)
+            tail = torch.zeros((1, 64, 2), device=device)
+            if previous is not None:
+                context, tail = previous[0][:, :, -1:], previous[1][..., -2:]
+            state["previous"] = (window, audio_ref)
+            for value in (window, audio_ref, context, tail):
+                isend(value, owner(chunk))
+        else:
+            extra.pop("windows", None)
+
+        # The decode rank decodes window chunk-2 first, then hands it on.
+        if rank == decoder and 0 <= chunk - 2 < windows_before:
+            j = chunk - 2
+            if j in state["latents"]:
+                z = state["latents"].pop(j)
+            else:
+                work, z = state["inbox"].pop(("z", j))
                 work.wait()
-            state["outgoing"] = []
-            if state["incoming"] is not None:
-                works, window, audio_ref, block = state["incoming"]
-                for work in works:
-                    work.wait()
-                req = ViduS3AvatarRefinerRequest(
-                    window, audio_ref, state["reference"], state["start"], seed
-                )
-                if os.environ.get("VIDU_RT_FAKE_REFINE"):
-                    # Benchmark only: emulate refiners on other GPUs.
-                    first = state["start"] == 0
-                    result = torch.zeros(
-                        (1, 48, 4 if first else 3, height // 16, width // 16),
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                else:
-                    with set_forward_context(block, None, batch, quality=batch.quality):
-                        result = self.model.infer(req)
-                if not decode_rank0:
-                    result = marked_video(self.vae.decode_chunk(result, fast=fast))
-                result = result.float().contiguous()
-                state["outgoing"].append((dist.isend(result, ranks[0], group=comm), result))
-                state["start"] += window.size(2)
-            state["incoming"] = None
-            if not flush:
-                window = torch.empty(
-                    (1, 48, 4 if batch.block_idx == 0 else 3, height // 32, width // 32),
-                    dtype=torch.float32,
-                    device=device,
-                )
-                audio_ref = torch.empty((1, 64, 25), dtype=torch.float32, device=device)
-                works = [dist.irecv(v, ranks[0], group=comm) for v in (window, audio_ref)]
-                state["incoming"] = (works, window, audio_ref, batch.block_idx)
-        batch.num_frames = 0
-        return OutputBatch(output=None, fps=24, metrics=batch.metrics)
+            frames = marked_video(self.vae.decode_chunk(z, fast=fast)).float()
+            if decoder == 0:
+                output = frames
+            else:
+                isend(frames, 0)
+
+        # A refiner refines the window it received last chunk.
+        if rank in refiners and ("w", chunk - 1) in state["inbox"]:
+            j = chunk - 1
+            received = state["inbox"].pop(("w", j))
+            for work, _ in received:
+                work.wait()
+            window, audio_ref, context, tail = (value for _, value in received)
+            self.model.reset()
+            if j > 0:
+                self.model.previous_lr = context
+                self.model.dac_tail = tail.to(self.model.dtype)
+                self.model.next_start = 1 + 3 * j
+            req = ViduS3AvatarRefinerRequest(
+                window, audio_ref, state["reference"], self.model.next_start, seed
+            )
+            if os.environ.get("VIDU_RT_FAKE_REFINE"):
+                # Benchmark only: emulate refiners on other GPUs.
+                z = torch.zeros((1, *hr[:1], window.size(2), *hr[1:]), device=device)
+            else:
+                with set_forward_context(j, None, batch, quality=batch.quality):
+                    z = self.model.infer(req).float()
+            if rank == decoder:
+                state["latents"][j] = z
+            else:
+                isend(z, decoder)
+
+        # Post this chunk's receives.
+        if rank in refiners and not flush and owner(chunk) == rank:
+            first = chunk == 0
+            shapes = (
+                (1, 48, 4 if first else 3, *lr[1:]),
+                (1, 64, 25),
+                (1, 48, 1, *lr[1:]),
+                (1, 64, 2),
+            )
+            state["inbox"][("w", chunk)] = [irecv(shape, 0) for shape in shapes]
+        j = chunk - 1
+        if rank == decoder and 0 <= j < state["windows"] and owner(j) != decoder:
+            first = j == 0
+            state["inbox"][("z", j)] = irecv((1, 48, 4 if first else 3, *hr[1:]), owner(j))
+        j = chunk - 2
+        if rank == 0 and decoder != 0 and 0 <= j < windows_before:
+            state["frames"][j] = irecv(
+                (1, 3, 13 if j == 0 else 12, height, width), decoder
+            )
+        if ops:
+            works = dist.batch_isend_irecv(ops)
+            # NCCL coalesces the group into one work; waiting on it covers all.
+            if len(works) != len(ops):
+                works = [works[-1]] * len(ops)
+            for slot, work in zip(slots, works):
+                slot[0] = work
+        # Rank 0 emits the frames posted last chunk.
+        if rank == 0 and decoder != 0 and (chunk - 3) in state["frames"]:
+            work, frames = state["frames"].pop(chunk - 3)
+            work.wait()
+            output = frames
+        batch.num_frames = output.size(2)
+        return OutputBatch(
+            output=output if rank == 0 else None, fps=24, metrics=batch.metrics
+        )
 
     def _forward_realtime(self, batch, marked_video):
         # Refine and decode one live window; the refiner and the causal VAE
