@@ -138,7 +138,7 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
 
         # Flush chunks after the end drain the windows still in the pipeline.
         state.pipelined = (
-            (2 if os.environ.get("VIDU_RT_DECODE_RANK0") == "1" else 1)
+            2
             if os.environ.get("VIDU_RT_PIPELINE") == "1"
             and get_global_server_args().num_gpus == 2
             else 0
