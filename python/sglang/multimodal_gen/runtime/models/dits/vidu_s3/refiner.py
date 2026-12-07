@@ -142,6 +142,28 @@ class RMSNorm(nn.Module):
         return eager()
 
 
+def _sm120_cudnn_sdpa(x):
+    """cuDNN attention on SM120, ~3 % faster than flash for the refiner window.
+
+    Same math with a different accumulation order, so only the fused (lossless)
+    path uses it.
+    """
+    import contextlib
+    import os
+
+    if (
+        x.is_cuda
+        and torch.cuda.get_device_capability(x.device)[0] == 12
+        and not os.environ.get("VIDU_NO_CUDNN_SDPA")
+    ):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        return sdpa_kernel(
+            [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION], set_priority=True
+        )
+    return contextlib.nullcontext()
+
+
 class RefinerAttention(nn.Module):
     def __init__(
         self,
@@ -259,7 +281,8 @@ class RefinerAttention(nn.Module):
                 self.attn.softmax_scale,
             )
             if out is None:
-                out = self.attn(q_all[None], k_all[None], v_all[None])
+                with _sm120_cudnn_sdpa(video):
+                    out = self.attn(q_all[None], k_all[None], v_all[None])
             else:
                 out = out.transpose(1, 2)
             if self.cp_group is None:
