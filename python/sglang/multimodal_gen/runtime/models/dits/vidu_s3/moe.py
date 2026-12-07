@@ -12,6 +12,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_FUSED_OPS,
+    vidu_dense_residual_and_norm,
+    vidu_dense_rms_affine,
+)
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import (
@@ -638,6 +643,28 @@ class MoEBlock(ViduS3BackboneBlock):
         self.a_adamod = AdaLN(hidden, dtype=torch.bfloat16) if avatar else None
         if avatar:
             self.a_mlp = MLP(hidden, condition_ffn, tp_group, slices)
+        VIDU_S3_FUSED_OPS.mark(self)
+
+    def _fused(self, x: Tensor) -> bool:
+        return bool(
+            getattr(self, "_sgl_vidu_s3_fused_ops_enabled", False)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        )
+
+    def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
+        """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
+        if self._fused(x):
+            return vidu_dense_rms_affine(x, scale, residual)
+        out = self.norm(x) * scale
+        return out if residual is None else residual + out
+
+    def _residual_then_scaled(self, update, gate, residual, next_scale):
+        """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
+        if self._fused(update):
+            return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
+        residual = residual + self.norm(update) * gate
+        return residual, self.norm(residual) * next_scale
 
     def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
         # Each GEMM keeps its single-timestep row shape; tables are runtime activations.
@@ -678,12 +705,12 @@ class MoEBlock(ViduS3BackboneBlock):
         ref_input = refs
         if pos.references is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
-            ref_input = self.norm(refs) * rs
+            ref_input = self._scaled(refs, rs)
         vx, ax, rx, cx, current = self.self_attention.avatar(
-            self.norm(video) * xs,
-            self.norm(audio) * audio_attn_scale,
+            self._scaled(video, xs),
+            self._scaled(audio, audio_attn_scale),
             ref_input,
-            self.norm(caption) * cs if caption_kv is None else None,
+            self._scaled(caption, cs) if caption_kv is None else None,
             pos,
             history,
             caption_kv=caption_kv,
@@ -692,21 +719,19 @@ class MoEBlock(ViduS3BackboneBlock):
             reference_pending=reference_pending,
         )
         if rx is not None:
-            refs = refs + self.norm(rx) * rg
+            refs, ref_in = self._residual_then_scaled(rx, rg, refs, rms)
             counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            refs = refs + self.norm(self.x_mlp(self.norm(refs) * rms, counts)) * rmg
-        video = video + self.norm(vx) * xg
+            refs = self._scaled(self.x_mlp(ref_in, counts), rmg, refs)
+        video, video_in = self._residual_then_scaled(vx, xg, video, xms)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        video = video + self.norm(self.x_mlp(self.norm(video) * xms, counts)) * xmg
-        audio = audio + self.norm(ax) * ag
+        video = self._scaled(self.x_mlp(video_in, counts), xmg, video)
+        audio, audio_in = self._residual_then_scaled(ax, ag, audio, ams)
         counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams, counts)) * amg
+        audio = self._scaled(self.a_mlp(audio_in, counts), amg, audio)
         if not self.last and caption_kv is None:
-            caption = caption + self.norm(cx) * cg
+            caption, caption_in = self._residual_then_scaled(cx, cg, caption, cms)
             counts = sequence_counts(pos.caption_tokens, self.tp_group)
-            caption = (
-                caption + self.norm(self.c_mlp(self.norm(caption) * cms, counts)) * cmg
-            )
+            caption = self._scaled(self.c_mlp(caption_in, counts), cmg, caption)
         return video, audio, refs, caption, current
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
@@ -743,8 +768,8 @@ class MoEBlock(ViduS3BackboneBlock):
         if source is not None:
             ss, sg, sms, smg = self.x_modulation[0].unbind(0)
         vx, sx, current = self.self_attention.editing(
-            self.norm(video) * xs,
-            self.norm(source) * ss if source is not None else None,
+            self._scaled(video, xs),
+            self._scaled(source, ss) if source is not None else None,
             conditions,
             pos,
             history,
@@ -752,26 +777,24 @@ class MoEBlock(ViduS3BackboneBlock):
             workspace=workspace,
         )
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        video = video + self.norm(vx) * xg
+        video, x_in = self._residual_then_scaled(vx, xg, video, xms)
         if self.last:
-            video = video + self.norm(self.x_mlp(self.norm(video) * xms, counts)) * xmg
+            video = self._scaled(self.x_mlp(x_in, counts), xmg, video)
         elif source is None:
-            x_in = self.norm(video) * xms
             x_out = (
                 self.x_mlp.editing_targets(x_in, counts)
                 if isinstance(self.x_mlp, MoE)
                 else self.x_mlp(x_in)
             )
-            video = video + self.norm(x_out) * xmg
+            video = self._scaled(x_out, xmg, video)
         else:
-            source = source + self.norm(sx) * sg
-            x_in, s_in = self.norm(video) * xms, self.norm(source) * sms
+            source, s_in = self._residual_then_scaled(sx, sg, source, sms)
             paired_counts = tuple(2 * count for count in counts)
             x_out, s_out = self.x_mlp(torch.cat((x_in, s_in)), paired_counts).split(
                 (len(video), len(source))
             )
-            video = video + self.norm(x_out) * xmg
-            source = source + self.norm(s_out) * smg
+            video = self._scaled(x_out, xmg, video)
+            source = self._scaled(s_out, smg, source)
         return video, source, current
 
 

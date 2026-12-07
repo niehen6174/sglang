@@ -17,6 +17,9 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.requests import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 
 from .realtime import ViduS3RealtimeState
 
@@ -84,6 +87,9 @@ class ViduS3BackboneStage(PipelineStage):
         return batch
 
     def forward(self, batch, server_args):
+        # Mount the lossless fused kernels per request (realtime chunks too).
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch)
         extra = batch.extra
@@ -213,6 +219,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
 
         from .presentation import marked_video
 
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch, marked_video)
         extra = batch.extra

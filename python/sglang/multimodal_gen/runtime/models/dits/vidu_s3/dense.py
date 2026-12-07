@@ -12,6 +12,12 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_FUSED_OPS,
+    vidu_dense_residual_and_norm,
+    vidu_dense_rms_affine,
+    vidu_qkv_qk_rmsnorm_rope,
+)
 from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
     can_use_qkv_head_rmsnorm,
     qkv_head_rmsnorm_bitexact,
@@ -64,6 +70,30 @@ class EditingPositions(NamedTuple):
     window_video: RotaryPhases
     source_segment: RotaryPhases
     sink_chunks: int
+
+
+class StepKV(NamedTuple):
+    """One chunk's attention KV; only rows ``start:end`` change between steps.
+
+    History, references and conditions are the same at every Euler step of a
+    chunk, so the buffer is built once and later steps write the current
+    chunk's rows in place. The other rows keep their values, so attention
+    reads exactly what a fresh concatenation would give.
+    """
+
+    key: Tensor
+    value: Tensor
+    start: int
+    end: int
+
+
+def fused_ops(module: nn.Module, x: Tensor) -> bool:
+    """The lossless VIDU_S3_FUSED_OPS kernels apply (mounted per request)."""
+    return bool(
+        getattr(module, "_sgl_vidu_s3_fused_ops_enabled", False)
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+    )
 
 
 def rotary_rows(phases: RotaryPhases, start: int, count: int) -> RotaryPhases:
@@ -231,6 +261,30 @@ class DenseAttention(nn.Module):
             if reference_embeddings
             else None
         )
+        VIDU_S3_FUSED_OPS.mark(self)
+
+    def _fused_qkv(
+        self, qkv, phases, step_kv: StepKV, *, identity=None, raw_k: bool
+    ) -> tuple[Tensor, Tensor | None]:
+        """Lossless: q/k RMSNorm + RoPE (+ identity), k and v written into step_kv.
+
+        Returns q and, when ``raw_k``, the normalized key before rotation.
+        """
+        rows = slice(step_kv.start, step_kv.end)
+        out = vidu_qkv_qk_rmsnorm_rope(
+            qkv,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            phases.cos,
+            phases.sin,
+            phases.widths,
+            round_norm_before_rope=True,
+            identity=identity,
+            out_k=step_kv.key[rows],
+            out_v=step_kv.value[rows],
+            return_raw_k=raw_k,
+        )
+        return out[0], (out[3] if raw_k else None)
 
     def prepare_conditions(
         self,
@@ -298,21 +352,9 @@ class DenseAttention(nn.Module):
             raw_audio,
         )
 
-    def forward(
-        self, video, conditions: Conditions, history: list[KV], video_rope, history_rope
-    ):
-        counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
-        q, k, v = split_qkv(
-            sequence_to_heads(qkv, counts, self.cp_group),
-            self.q_layernorm,
-            self.k_layernorm,
-        )
-        current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
-        identity = None if self.r_embed is None else self.r_embed.weight[0]
-        if identity is not None:
-            q, k = q + identity, k + identity
+    def _avatar_step_kv(
+        self, conditions: Conditions, history, history_rope, current: KV, identity
+    ) -> StepKV:
         blocks = []
         if conditions.reference is not None:
             blocks.append((conditions.reference, None))
@@ -320,15 +362,66 @@ class DenseAttention(nn.Module):
         blocks.extend(rotated_history(history, history_rope) if history else ())
         history_end = sum(kv.key.shape[0] for kv, _ in blocks)
         blocks.extend(
-            ((KV(k, v), None), (conditions.audio, None), (conditions.caption, None))
+            ((current, None), (conditions.audio, None), (conditions.caption, None))
         )
         key, value = concat_kv(blocks)
         if identity is not None and history:
             key[history_start:history_end] += identity
-        out = self.attn(q[None], key[None], value[None])[0]
-        return self.x_proj(
-            heads_to_sequence(out, counts, self.cp_group).flatten(1)
-        ), current
+        return StepKV(key, value, history_end, history_end + current.key.shape[0])
+
+    def forward(
+        self,
+        video,
+        conditions: Conditions,
+        history: list[KV],
+        video_rope,
+        history_rope,
+        *,
+        step_kv: StepKV | None = None,
+        return_kv: bool = True,
+    ):
+        """Attend the current chunk; returns (output, raw current KV, step KV).
+
+        Pass the returned ``step_kv`` back on the chunk's later steps to skip
+        rebuilding the history and condition rows.
+        """
+        counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
+        qkv = sequence_to_heads(
+            self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim)),
+            counts,
+            self.cp_group,
+        )
+        identity = None if self.r_embed is None else self.r_embed.weight[0]
+        if fused_ops(self, qkv):
+            if step_kv is None:
+                empty = qkv.new_empty(qkv.shape[:2] + qkv.shape[3:])
+                step_kv = self._avatar_step_kv(
+                    conditions, history, history_rope, KV(empty, empty), identity
+                )
+            q, raw_k = self._fused_qkv(
+                qkv, video_rope, step_kv, identity=identity, raw_k=return_kv
+            )
+            rows = slice(step_kv.start, step_kv.end)
+            current = KV(raw_k, step_kv.value[rows].clone()) if return_kv else None
+        else:
+            q, k, v = split_qkv(qkv, self.q_layernorm, self.k_layernorm)
+            current = KV(k, v)
+            q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
+            if identity is not None:
+                q, k = q + identity, k + identity
+            if step_kv is None:
+                step_kv = self._avatar_step_kv(
+                    conditions, history, history_rope, KV(k, v), identity
+                )
+            else:
+                step_kv.key[step_kv.start : step_kv.end].copy_(k)
+                step_kv.value[step_kv.start : step_kv.end].copy_(v)
+        out = self.attn(q[None], step_kv.key[None], step_kv.value[None])[0]
+        return (
+            self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)),
+            current,
+            step_kv,
+        )
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         shape = (self.heads, 3, self.head_dim)
@@ -375,22 +468,38 @@ class DenseAttention(nn.Module):
         *,
         cache_sink: bool,
         source_kv: KV | None,
+        step_kv: StepKV | None = None,
+        return_kv: bool = True,
     ):
+        """Returns (target out, source out, current video KV, source KV, step KV).
+
+        Pass the returned ``step_kv`` back on the window's later steps: only the
+        target rows (and the source rows when the source is recomputed) change.
+        """
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.cp_group)
         xqkv = sequence_to_heads(
             self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group
         )
-        xq, xk, xv = split_qkv(xqkv, self.q_layernorm, self.k_layernorm)
-        raw_video = KV(xk, xv)
-        xq, xk = apply_rotary(xq, pos.video), apply_rotary(xk, pos.video)
+        fused = fused_ops(self, xqkv)
 
         if source_kv is None:
             nqkv = sequence_to_heads(
                 self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
             )
-            nq, nk, nv = split_qkv(nqkv, self.q_layernorm, self.k_layernorm)
-            nq, nk = apply_rotary(nq, pos.video), apply_rotary(nk, pos.video)
+            if fused:
+                nq, nk, nv = vidu_qkv_qk_rmsnorm_rope(
+                    nqkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    pos.video.cos,
+                    pos.video.sin,
+                    pos.video.widths,
+                    round_norm_before_rope=True,
+                )
+            else:
+                nq, nk, nv = split_qkv(nqkv, self.q_layernorm, self.k_layernorm)
+                nq, nk = apply_rotary(nq, pos.video), apply_rotary(nk, pos.video)
             # R1 uses a full-head segment rotation in the activation dtype.
             nq = apply_rotary(nq, pos.source_segment, low_precision=True)
             nk = apply_rotary(nk, pos.source_segment, low_precision=True)
@@ -402,24 +511,54 @@ class DenseAttention(nn.Module):
         else:
             source_out = None
 
-        sink, window = history[: pos.sink_chunks], history[pos.sink_chunks :]
-        key, value = concat_kv(
-            [(kv, None) for kv in sink]
-            + (rotated_history(window, pos.window_video) if window else [])
-            + [
-                (conditions.reference, None),
-                (conditions.caption, None),
-                (KV(xk, xv), None),
-                (source_kv, None),
-            ]
-        )
-        out = self.attn(xq[None], key[None], value[None])[0]
+        def build(current: KV) -> StepKV:
+            sink, window = history[: pos.sink_chunks], history[pos.sink_chunks :]
+            blocks = (
+                [(kv, None) for kv in sink]
+                + (rotated_history(window, pos.window_video) if window else [])
+                + [(conditions.reference, None), (conditions.caption, None)]
+            )
+            start = sum(kv.key.shape[0] for kv, _ in blocks)
+            key, value = concat_kv(blocks + [(current, None), (source_kv, None)])
+            return StepKV(key, value, start, start + current.key.shape[0])
+
+        if fused:
+            if step_kv is None:
+                empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
+                step_kv = build(KV(empty, empty))
+            elif source_out is not None:
+                step_kv.key[step_kv.end :].copy_(source_kv.key)
+                step_kv.value[step_kv.end :].copy_(source_kv.value)
+            raw = return_kv and not cache_sink
+            xq, raw_k = self._fused_qkv(xqkv, pos.video, step_kv, raw_k=raw)
+            rows = slice(step_kv.start, step_kv.end)
+            if not return_kv:
+                current_video = None
+            elif cache_sink:
+                current_video = KV(
+                    step_kv.key[rows].clone(), step_kv.value[rows].clone()
+                )
+            else:
+                current_video = KV(raw_k, step_kv.value[rows].clone())
+        else:
+            xq, xk, xv = split_qkv(xqkv, self.q_layernorm, self.k_layernorm)
+            raw_video = KV(xk, xv)
+            xq, xk = apply_rotary(xq, pos.video), apply_rotary(xk, pos.video)
+            if step_kv is None:
+                step_kv = build(KV(xk, xv))
+            else:
+                step_kv.key[step_kv.start : step_kv.end].copy_(xk)
+                step_kv.value[step_kv.start : step_kv.end].copy_(xv)
+                if source_out is not None:
+                    step_kv.key[step_kv.end :].copy_(source_kv.key)
+                    step_kv.value[step_kv.end :].copy_(source_kv.value)
+            # Sink positions stay fixed; rolling keys are re-rotated after eviction.
+            current_video = KV(xk, xv) if cache_sink else raw_video
+        out = self.attn(xq[None], step_kv.key[None], step_kv.value[None])[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
-        # Sink positions stay fixed; rolling keys are re-rotated after eviction.
-        current_video = KV(xk, xv) if cache_sink else raw_video
-        return target_out, source_out, current_video, source_kv
+        return target_out, source_out, current_video, source_kv, step_kv
 
 
 class DenseBlock(ViduS3BackboneBlock):
@@ -468,6 +607,20 @@ class DenseBlock(ViduS3BackboneBlock):
             )
         )
         self.norm = RMSNorm(hidden, affine=False)
+        VIDU_S3_FUSED_OPS.mark(self)
+
+    def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
+        """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
+        if fused_ops(self, x):
+            return vidu_dense_rms_affine(x, scale, residual)
+        return self.norm.scaled(x, scale, residual)
+
+    def _residual_then_scaled(self, update, gate, residual, next_scale):
+        """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
+        if fused_ops(self, update):
+            return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
+        residual = self.norm.scaled(update, gate, residual)
+        return residual, self.norm.scaled(residual, next_scale)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         self.register_buffer(
@@ -531,20 +684,30 @@ class DenseBlock(ViduS3BackboneBlock):
         return caption, audio, reference, conditions, raw_audio
 
     def forward_avatar(
-        self, video, step: int, conditions, history, video_rope, history_rope
+        self,
+        video,
+        step: int,
+        conditions,
+        history,
+        video_rope,
+        history_rope,
+        *,
+        step_kv: StepKV | None = None,
+        return_kv: bool = True,
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
-        attended, kv = self.self_attention(
-            self.norm.scaled(video, scale),
+        attended, kv, step_kv = self.self_attention(
+            self._scaled(video, scale),
             conditions,
             history,
             video_rope,
             history_rope,
+            step_kv=step_kv,
+            return_kv=return_kv,
         )
-        video = self.norm.scaled(attended, gate, video)
-        video_out = self.x_mlp(self.norm.scaled(video, mlp_scale))
-        video = self.norm.scaled(video_out, mlp_gate, video)
-        return video, kv
+        video, video_in = self._residual_then_scaled(attended, gate, video, mlp_scale)
+        video = self._scaled(self.x_mlp(video_in), mlp_gate, video)
+        return video, kv, step_kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
@@ -575,31 +738,33 @@ class DenseBlock(ViduS3BackboneBlock):
         *,
         cache_sink: bool,
         source_kv: KV | None,
+        step_kv: StepKV | None = None,
+        return_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
-        vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
-            self.norm.scaled(target, xs),
-            self.norm.scaled(source, ns) if source is not None else None,
+        vx, nx, video_kv, source_kv, step_kv = self.self_attention.forward_editing(
+            self._scaled(target, xs),
+            self._scaled(source, ns) if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
             source_kv=source_kv,
+            step_kv=step_kv,
+            return_kv=return_kv,
         )
-        target = self.norm.scaled(vx, xg, target)
-        target_in = self.norm.scaled(target, xms)
+        target, target_in = self._residual_then_scaled(vx, xg, target, xms)
         if source is None:
             target_out = self.x_mlp(target_in)
         else:
-            source = self.norm.scaled(nx, ng, source)
-            source_in = self.norm.scaled(source, nms)
+            source, source_in = self._residual_then_scaled(nx, ng, source, nms)
             target_out, source_out = self.x_mlp(
                 torch.cat((target_in, source_in))
             ).split((len(target), len(source)))
-            source = self.norm.scaled(source_out, nmg, source)
-        target = self.norm.scaled(target_out, xmg, target)
-        return target, source, video_kv, source_kv
+            source = self._scaled(source_out, nmg, source)
+        target = self._scaled(target_out, xmg, target)
+        return target, source, video_kv, source_kv, step_kv
 
 
 class FinalLayer(nn.Module):
