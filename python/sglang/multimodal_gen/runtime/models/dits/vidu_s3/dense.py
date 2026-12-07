@@ -100,43 +100,20 @@ def fused_ops(module: nn.Module, *tensors: Tensor | None) -> bool:
     )
 
 
-def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
-    """Concatenate KV blocks along tokens, rotating the keys that carry phases.
-
-    Rotated keys are written straight into the result, which matches rotating
-    them first and concatenating after, without the intermediate copies.
-    """
-    first = blocks[0][0].key
-    total = sum(kv.key.shape[0] for kv, _ in blocks)
-    key = first.new_empty((total, *first.shape[1:]))
-    start = run_start = 0
-    run = []
-    for kv, phases in blocks:
-        count = kv.key.shape[0]
-        if phases is None:
-            run.append(kv.key)
-        else:
-            if run:
-                torch.cat(run, out=key[run_start:start])
-                run = []
-            apply_rotary(kv.key, phases, out=key[start : start + count])
-            run_start = start + count
-        start += count
-    if run:
-        torch.cat(run, out=key[run_start:start])
-    return KV(key, torch.cat([kv.value for kv, _ in blocks]))
+def concat_kv(blocks: list[KV]) -> KV:
+    return KV(
+        torch.cat([kv.key for kv in blocks]), torch.cat([kv.value for kv in blocks])
+    )
 
 
-def rotated_history(
-    history: list[KV], phases: RotaryPhases
-) -> list[tuple[KV, RotaryPhases | None]]:
-    """The history as one block, its keys rotated by a table built for all chunks.
+def rotated_history(history: list[KV], phases: RotaryPhases) -> KV:
+    """The history chunks as one block, its keys rotated in a single launch.
 
     RoPE is per token, so one rotation over the concatenated chunks gives the
-    same values as one per chunk, with one launch instead of one per chunk.
+    same values as one per chunk.
     """
-    key = apply_rotary(torch.cat([kv.key for kv in history]), phases)
-    return [(KV(key, torch.cat([kv.value for kv in history])), None)]
+    history = concat_kv(history)
+    return KV(apply_rotary(history.key, phases), history.value)
 
 
 class RMSNorm(nn.Module):
@@ -353,16 +330,12 @@ class DenseAttention(nn.Module):
     def _avatar_step_kv(
         self, conditions: Conditions, history, history_rope, current: KV, identity
     ) -> StepKV:
-        blocks = []
-        if conditions.reference is not None:
-            blocks.append((conditions.reference, None))
-        history_start = sum(kv.key.shape[0] for kv, _ in blocks)
-        blocks.extend(rotated_history(history, history_rope) if history else ())
-        history_end = sum(kv.key.shape[0] for kv, _ in blocks)
-        blocks.extend(
-            ((current, None), (conditions.audio, None), (conditions.caption, None))
-        )
-        key, value = concat_kv(blocks)
+        blocks = [] if conditions.reference is None else [conditions.reference]
+        history_start = sum(kv.key.shape[0] for kv in blocks)
+        if history:
+            blocks.append(rotated_history(history, history_rope))
+        history_end = sum(kv.key.shape[0] for kv in blocks)
+        key, value = concat_kv(blocks + [current, conditions.audio, conditions.caption])
         if identity is not None and history:
             key[history_start:history_end] += identity
         return StepKV(key, value, history_end, history_end + current.key.shape[0])
@@ -512,12 +485,12 @@ class DenseAttention(nn.Module):
         def build(current: KV) -> StepKV:
             sink, window = history[: pos.sink_chunks], history[pos.sink_chunks :]
             blocks = (
-                [(kv, None) for kv in sink]
-                + (rotated_history(window, pos.window_video) if window else [])
-                + [(conditions.reference, None), (conditions.caption, None)]
+                list(sink)
+                + ([rotated_history(window, pos.window_video)] if window else [])
+                + [conditions.reference, conditions.caption]
             )
-            start = sum(kv.key.shape[0] for kv, _ in blocks)
-            key, value = concat_kv(blocks + [(current, None), (source_kv, None)])
+            start = sum(kv.key.shape[0] for kv in blocks)
+            key, value = concat_kv(blocks + [current, source_kv])
             return StepKV(key, value, start, start + current.key.shape[0])
 
         if fused:

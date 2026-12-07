@@ -157,8 +157,8 @@ def test_synthetic_warmup_request_is_admitted_like_a_request(avatar):
 
 
 @pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
-@pytest.mark.parametrize("num_gpus", [1, 2, 4])
-def test_mini_accepts_one_two_or_four_gpus(variant, num_gpus):
+@pytest.mark.parametrize("num_gpus", [1, 2, 3, 4])
+def test_mini_gpu_counts(variant, num_gpus):
     args = SimpleNamespace(
         model_variant=variant,
         warmup_mode="off",
@@ -172,24 +172,10 @@ def test_mini_accepts_one_two_or_four_gpus(variant, num_gpus):
         num_gpus=num_gpus,
         tp_size=None,
     )
-    ViduS3PipelineConfig().validate_server_args(args)
-
-
-def test_mini_rejects_unsupported_gpu_count():
-    args = SimpleNamespace(
-        model_variant="editing-mini",
-        warmup_mode="off",
-        warmup_resolutions=None,
-        nnodes=1,
-        dp_size=1,
-        pp_size=1,
-        enable_cfg_parallel=False,
-        ring_degree=1,
-        encoder_parallel=None,
-        num_gpus=3,
-        tp_size=None,
-    )
-    with pytest.raises(ValueError, match="one, two, or four"):
+    if num_gpus == 3:
+        with pytest.raises(ValueError, match="one, two, or four"):
+            ViduS3PipelineConfig().validate_server_args(args)
+    else:
         ViduS3PipelineConfig().validate_server_args(args)
 
 
