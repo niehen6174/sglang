@@ -5,6 +5,8 @@ import copy
 from collections import OrderedDict
 from pathlib import Path
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -204,6 +206,21 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
         self.tile_graphs = TileEncodeGraphs()
         self.fast_decoder = self._channels_last_decoder(self.decoder)
+        if (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and not os.environ.get("VIDU_NO_VAE_FUSE")
+        ):
+            # The Wan decoder fast path fuses RMSNorm + SiLU on channels_last
+            # inputs. The fast decoder only serves quality levels above "exact",
+            # so its gate stays on.
+            from .fast_path_gate import _VAE_FAST_PATH_GATES
+            from .wan_vae_cuda_opt import maybe_optimize_wan_vae
+
+            maybe_optimize_wan_vae(self.fast_decoder)
+            gate = _VAE_FAST_PATH_GATES.get(self.fast_decoder)
+            if gate is not None:
+                gate.enabled = True
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
         self._encode_graphs_failed = False
