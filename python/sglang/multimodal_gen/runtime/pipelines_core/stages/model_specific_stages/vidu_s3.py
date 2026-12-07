@@ -414,6 +414,50 @@ class ViduS3VisualEncodingStage(PipelineStage):
         return batch
 
 
+_REFINE_STAGE = [None]
+
+
+def _offline_exchange(batch, j, window=None, frames=None):
+    """One batched point-to-point exchange of the offline pipeline.
+
+    Exchange j moves window j from rank 0 to rank 1 and the frames of window
+    j - 1 back; a final exchange (j == windows) moves only the last frames.
+    Both ranks issue the same exchanges in the same order, each as one NCCL
+    group, so neither direction blocks the other. Returns rank 0's received
+    frames slot (work, tensor) or None.
+    """
+    group = get_replica_group()
+    device = get_local_torch_device()
+    peer = group.ranks[1 - group.rank_in_group]
+    windows = round((batch.extra["valid_frames"] - 1) / 12)
+    ops, slot = [], None
+    if group.rank_in_group == 0:
+        if window is not None:
+            ops.append(dist.P2POp(dist.isend, window, peer, group=group.device_group))
+        if j >= 1:
+            count = 13 if j == 1 else 12
+            buffer = torch.empty(
+                (1, 3, count, batch.height, batch.width), dtype=torch.float32, device=device
+            )
+            ops.append(dist.P2POp(dist.irecv, buffer, peer, group=group.device_group))
+            slot = [None, buffer]
+    else:
+        if j < windows:
+            ops.append(dist.P2POp(dist.irecv, window, peer, group=group.device_group))
+        if frames is not None:
+            ops.append(dist.P2POp(dist.isend, frames, peer, group=group.device_group))
+    works = dist.batch_isend_irecv(ops) if ops else []
+    work = works[-1] if works else None
+    if slot is not None:
+        slot[0] = work
+    return (work, window, frames, slot)
+
+
+def _offline_pipeline() -> bool:
+    """Offline Avatar on two GPUs: rank 0 backbone, rank 1 refiner and decoder."""
+    return realtime_pipeline_layout() == ((0,), (1,), 1)
+
+
 def _on_backbone_rank() -> bool:
     layout = realtime_pipeline_layout()
     return layout is None or get_replica_group().rank_in_group in layout[0]
@@ -552,6 +596,13 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             return self._forward_realtime(batch)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        pipelined = self.avatar and _offline_pipeline()
+        if pipelined and not _on_backbone_rank():
+            _REFINE_STAGE[0]._refine_offline_rank1(batch)
+            for key in ("speech_cond", "avatar_reference_changes", "avatar_reference_latents"):
+                extra.pop(key, None)
+            extra["windows"] = None
+            return batch
         # Avatar reference sets switch at their start times (body seconds).
         changes = iter(extra.pop("avatar_reference_changes", ()))
         change = next(changes, None)
@@ -577,6 +628,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             )
             chunks = batch.latents.size(2)
         outputs = []
+        sent = []
         intervals = extra["caption_intervals"]
         last = None
         idx = 0
@@ -586,7 +638,10 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             self.model.reset()
             try:
                 for i in range(chunks):
-                    self.check_cancelled(batch)
+                    # The pipelined ranks run different loops: no per-chunk
+                    # collective cancellation checks there.
+                    if not pipelined:
+                        self.check_cancelled(batch)
                     t = max(0, i - 1) * 0.5 if self.avatar else 0
                     while idx + 1 < len(intervals) and intervals[idx + 1][0] <= t:
                         idx += 1
@@ -610,8 +665,16 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
                     with set_forward_context(i, None, batch, quality=batch.quality):
                         outputs.append(
                             self.model.infer(
-                                r, on_step=lambda: self.check_cancelled(batch)
+                                r,
+                                on_step=None
+                                if pipelined
+                                else lambda: self.check_cancelled(batch),
                             )
+                        )
+                    if pipelined and i >= 1:
+                        window = torch.cat(outputs[:2], dim=2) if i == 1 else outputs[i]
+                        sent.append(
+                            _offline_exchange(batch, i - 1, window.float().contiguous())
                         )
                     last = idx
             finally:
@@ -619,6 +682,9 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
         extra["windows"] = (
             [torch.cat(outputs[:2], dim=2), *outputs[2:]] if self.avatar else outputs
         )
+        if pipelined:
+            extra["windows"] = None
+            extra["pipeline_sent"] = sent
         return batch
 
 
@@ -631,6 +697,7 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
     def __init__(self, model, vae, avatar):
         super().__init__()
         self.model, self.vae, self.avatar = model, vae, avatar
+        _REFINE_STAGE[0] = self
 
     def component_uses(self, server_args, stage_name=None):
         stage = self._component_stage_name(stage_name)
@@ -800,6 +867,105 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
             output=output if rank == 0 else None, fps=24, metrics=batch.metrics
         )
 
+    def _refine_offline_rank1(self, batch):
+        """Offline pipeline, rank 1: refine and decode each window as it arrives.
+
+        Runs inside the backbone stage, concurrently with rank 0's backbone;
+        exchange j hands back the frames of window j - 1.
+        """
+        from .vidu_s3_media import marked_video
+
+        extra = batch.extra
+        device = get_local_torch_device()
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        windows = round((extra["valid_frames"] - 1) / 12)
+        reference = extra["reference_latents"][0]
+        fast = quality_allows(batch.quality, "lossless")
+        self._set_quality(batch.quality)
+        exchanges, frames = [], None
+        self.model.reset()
+        self.vae.reset_decode_state()
+        start = 0
+        try:
+            for i in range(windows):
+                lr = torch.empty(
+                    (1, 48, 4 if i == 0 else 3, batch.height // 32, batch.width // 32),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                exchange = _offline_exchange(batch, i, window=lr, frames=frames)
+                exchanges.append(exchange)
+                exchange[0].wait()
+                a = 8 + 25 * i
+                req = ViduS3AvatarRefinerRequest(
+                    lr, extra["audio_ref"][..., a : a + 25], reference, start, seed
+                )
+                with set_forward_context(i, None, batch, quality=batch.quality):
+                    z = self.model.infer(req)
+                decoded = self.vae.decode_chunk(z, fast=fast)
+                if i + 1 < windows:
+                    reference = self.vae.encode(decoded[:, :, -1:], image=True)
+                frames = marked_video(decoded).float().contiguous()
+                start += lr.size(2)
+        finally:
+            self.vae.reset_decode_state()
+            self.model.reset()
+        extra["pipeline_sent"] = exchanges
+        extra["pipeline_last_frames"] = frames
+
+    def _forward_offline_pipelined(self, batch, server_args):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+            EncodeWhileDecoding,
+            output_rank_video_path,
+        )
+
+        extra = batch.extra
+        group = get_replica_group()
+        exchanges = extra.pop("pipeline_sent", [])
+        windows = round((extra["valid_frames"] - 1) / 12)
+        # The final exchange moves the last window's frames.
+        final = _offline_exchange(
+            batch, windows, frames=extra.pop("pipeline_last_frames", None)
+        )
+        if group.rank_in_group != 0:
+            for work, *_ in (*exchanges, final):
+                if work is not None:
+                    work.wait()
+            return OutputBatch(output=None, fps=24, metrics=batch.metrics)
+        batch.num_frames = extra["valid_frames"]
+        path = output_rank_video_path(batch, server_args, 1)
+        writer = (
+            EncodeWhileDecoding(
+                path, batch, audio=extra.get("soundtrack"), audio_sample_rate=48000
+            )
+            if path
+            else None
+        )
+        runs, paths = [], None
+        try:
+            for _, _, _, slot in (*exchanges, final):
+                if slot is None:
+                    continue
+                slot[0].wait()
+                if writer is not None:
+                    writer(slot[1])
+                else:
+                    runs.append(slot[1].cpu())
+            if writer is not None:
+                paths = writer.finish()
+        except BaseException:
+            if writer is not None:
+                writer.abort()
+            raise
+        return OutputBatch(
+            output=torch.cat(runs, dim=2) if runs else None,
+            output_file_paths=paths,
+            audio=extra["soundtrack"][None],
+            audio_sample_rate=48000,
+            fps=24,
+            metrics=batch.metrics,
+        )
+
     def _forward_realtime(self, batch, marked_video):
         # Refine and decode one live window; the refiner and the causal VAE
         # decoder keep their state until the session is released.
@@ -881,6 +1047,8 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         self._set_quality(batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch, marked_video)
+        if self.avatar and _offline_pipeline():
+            return self._forward_offline_pipelined(batch, server_args)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         windows = extra.pop("windows")
