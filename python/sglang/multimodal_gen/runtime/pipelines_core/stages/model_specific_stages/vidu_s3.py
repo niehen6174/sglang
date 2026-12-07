@@ -417,6 +417,15 @@ class ViduS3VisualEncodingStage(PipelineStage):
 _REFINE_STAGE = [None]
 
 
+def _offline_layout(batch):
+    """(windows, LR frames of window j, decoded frames of window j) offline."""
+    if batch.audio_path:
+        windows = round((batch.extra["valid_frames"] - 1) / 12)
+        return windows, lambda j: 4 if j == 0 else 3, lambda j: 13 if j == 0 else 12
+    windows = batch.latents.size(2)
+    return windows, lambda j: 1, lambda j: 1 if j == 0 else 4
+
+
 def _offline_exchange(batch, j, window=None, frames=None):
     """One batched point-to-point exchange of the offline pipeline.
 
@@ -429,15 +438,16 @@ def _offline_exchange(batch, j, window=None, frames=None):
     group = get_replica_group()
     device = get_local_torch_device()
     peer = group.ranks[1 - group.rank_in_group]
-    windows = round((batch.extra["valid_frames"] - 1) / 12)
+    windows, _, decoded = _offline_layout(batch)
     ops, slot = [], None
     if group.rank_in_group == 0:
         if window is not None:
             ops.append(dist.P2POp(dist.isend, window, peer, group=group.device_group))
         if j >= 1:
-            count = 13 if j == 1 else 12
             buffer = torch.empty(
-                (1, 3, count, batch.height, batch.width), dtype=torch.float32, device=device
+                (1, 3, decoded(j - 1), batch.height, batch.width),
+                dtype=torch.float32,
+                device=device,
             )
             ops.append(dist.P2POp(dist.irecv, buffer, peer, group=group.device_group))
             slot = [None, buffer]
@@ -596,7 +606,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             return self._forward_realtime(batch)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
-        pipelined = self.avatar and _offline_pipeline()
+        pipelined = _offline_pipeline()
         if pipelined and not _on_backbone_rank():
             _REFINE_STAGE[0]._refine_offline_rank1(batch)
             for key in ("speech_cond", "avatar_reference_changes", "avatar_reference_latents"):
@@ -671,10 +681,19 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
                                 else lambda: self.check_cancelled(batch),
                             )
                         )
-                    if pipelined and i >= 1:
-                        window = torch.cat(outputs[:2], dim=2) if i == 1 else outputs[i]
+                    if pipelined and (i >= 1 or not self.avatar):
+                        # Avatar's first window joins the head and the first chunk.
+                        window = (
+                            torch.cat(outputs[:2], dim=2)
+                            if self.avatar and i == 1
+                            else outputs[i]
+                        )
                         sent.append(
-                            _offline_exchange(batch, i - 1, window.float().contiguous())
+                            _offline_exchange(
+                                batch,
+                                i - 1 if self.avatar else i,
+                                window.float().contiguous(),
+                            )
                         )
                     last = idx
             finally:
@@ -878,8 +897,8 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         extra = batch.extra
         device = get_local_torch_device()
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
-        windows = round((extra["valid_frames"] - 1) / 12)
-        reference = extra["reference_latents"][0]
+        windows, lr_frames, _ = _offline_layout(batch)
+        reference = extra["reference_latents"][0] if self.avatar else None
         fast = quality_allows(batch.quality, "lossless")
         self._set_quality(batch.quality)
         exchanges, frames = [], None
@@ -889,17 +908,20 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         try:
             for i in range(windows):
                 lr = torch.empty(
-                    (1, 48, 4 if i == 0 else 3, batch.height // 32, batch.width // 32),
+                    (1, 48, lr_frames(i), batch.height // 32, batch.width // 32),
                     dtype=torch.float32,
                     device=device,
                 )
                 exchange = _offline_exchange(batch, i, window=lr, frames=frames)
                 exchanges.append(exchange)
                 exchange[0].wait()
-                a = 8 + 25 * i
-                req = ViduS3AvatarRefinerRequest(
-                    lr, extra["audio_ref"][..., a : a + 25], reference, start, seed
-                )
+                if self.avatar:
+                    a = 8 + 25 * i
+                    req = ViduS3AvatarRefinerRequest(
+                        lr, extra["audio_ref"][..., a : a + 25], reference, start, seed
+                    )
+                else:
+                    req = ViduS3EditingRefinerRequest(lr, reference, start, seed)
                 with set_forward_context(i, None, batch, quality=batch.quality):
                     z = self.model.infer(req)
                 decoded = self.vae.decode_chunk(z, fast=fast)
@@ -922,7 +944,7 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         extra = batch.extra
         group = get_replica_group()
         exchanges = extra.pop("pipeline_sent", [])
-        windows = round((extra["valid_frames"] - 1) / 12)
+        windows, _, _ = _offline_layout(batch)
         # The final exchange moves the last window's frames.
         final = _offline_exchange(
             batch, windows, frames=extra.pop("pipeline_last_frames", None)
@@ -936,21 +958,30 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         path = output_rank_video_path(batch, server_args, 1)
         writer = (
             EncodeWhileDecoding(
-                path, batch, audio=extra.get("soundtrack"), audio_sample_rate=48000
+                path,
+                batch,
+                audio=extra.get("soundtrack"),
+                audio_sample_rate=48000 if self.avatar else None,
             )
             if path
             else None
         )
         runs, paths = [], None
+        remaining = batch.num_frames
         try:
             for _, _, _, slot in (*exchanges, final):
                 if slot is None:
                     continue
                 slot[0].wait()
+                # Editing pads the source to whole VAE groups: drop the extra frames.
+                run = slot[1][:, :, :remaining]
+                remaining -= run.size(2)
+                if not run.size(2):
+                    continue
                 if writer is not None:
-                    writer(slot[1])
+                    writer(run)
                 else:
-                    runs.append(slot[1].cpu())
+                    runs.append(run.cpu())
             if writer is not None:
                 paths = writer.finish()
         except BaseException:
@@ -960,8 +991,8 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         return OutputBatch(
             output=torch.cat(runs, dim=2) if runs else None,
             output_file_paths=paths,
-            audio=extra["soundtrack"][None],
-            audio_sample_rate=48000,
+            audio=extra["soundtrack"][None] if self.avatar else None,
+            audio_sample_rate=48000 if self.avatar else None,
             fps=24,
             metrics=batch.metrics,
         )
@@ -1047,7 +1078,7 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         self._set_quality(batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch, marked_video)
-        if self.avatar and _offline_pipeline():
+        if _offline_pipeline():
             return self._forward_offline_pipelined(batch, server_args)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
