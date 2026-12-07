@@ -63,7 +63,7 @@ class ViduS3RealtimeState:
         self.available = asyncio.Event()
         self.latest_event_id: int | None = None
         # The two-GPU pipeline emits each window one chunk late.
-        self.pipelined = False
+        self.pipelined = 0
 
     def clear(self) -> None:
         self.buffer.clear()
@@ -93,7 +93,7 @@ class ViduS3RealtimeState:
                 (bytes(self.buffer).ljust(VIDU_REALTIME_CHUNK_BYTES, b"\0"), None)
             )
             self.buffer.clear()
-        if self.pipelined:
+        for _ in range(self.pipelined):
             self.chunks.append((None, None))
         self.ended = True
         self.available.set()
@@ -136,9 +136,12 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
         state.clear()
         import os
 
+        # Flush chunks after the end drain the windows still in the pipeline.
         state.pipelined = (
-            os.environ.get("VIDU_RT_PIPELINE") == "1"
+            (2 if os.environ.get("VIDU_RT_DECODE_RANK0") == "1" else 1)
+            if os.environ.get("VIDU_RT_PIPELINE") == "1"
             and get_global_server_args().num_gpus == 2
+            else 0
         )
         if not isinstance(request.prompt, str) or not request.prompt.strip():
             raise ValueError("Vidu S3 Avatar needs a nonempty prompt")

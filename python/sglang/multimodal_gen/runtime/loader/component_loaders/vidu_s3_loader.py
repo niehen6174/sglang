@@ -33,6 +33,13 @@ def realtime_pipeline_enabled() -> bool:
     )
 
 
+def realtime_pipeline_lag() -> int:
+    """Chunks between a window's backbone and its frames in the pipeline."""
+    import os
+
+    return 2 if os.environ.get("VIDU_RT_DECODE_RANK0") == "1" else 1
+
+
 _SELF_GROUP = None
 
 

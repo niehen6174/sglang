@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 
 from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
     realtime_pipeline_enabled,
+    realtime_pipeline_lag,
 )
 
 from .vidu_s3_media import (
@@ -634,47 +635,82 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         ]
 
     def _forward_realtime_pipelined(self, batch, marked_video):
-        """Rank 1 refines and decodes window k-1 while rank 0 runs backbone k.
+        """Rank 1 refines window k-1 while rank 0 runs backbone k.
 
-        Rank 0 sends each LR window to rank 1 and emits the frames rank 1
-        returns one chunk later; a final flush chunk emits the last window.
+        Rank 0 sends each LR window (and its DAC tokens) to rank 1. By default
+        rank 1 also decodes and returns frames, so a window is emitted one
+        chunk late. With VIDU_RT_DECODE_RANK0=1 rank 1 returns the HR latent and
+        rank 0 decodes it one chunk later still, which balances the two GPUs.
+        Trailing flush chunks emit the last windows.
         """
         group = get_replica_group()
         rank, ranks, comm = group.rank_in_group, group.ranks, group.device_group
         extra = batch.extra
         flush = bool(batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION))
         device = get_local_torch_device()
+        decode_rank0 = realtime_pipeline_lag() == 2
+        fast = quality_allows(batch.quality, "lossless")
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+
+        def recv_tensor(shape_tail, src):
+            header = torch.empty(2, dtype=torch.int64, device=device)
+            dist.recv(header, src, group=comm)
+            count, code = header.tolist()
+            out = torch.empty(
+                (1, shape_tail[0], count, *shape_tail[1:]),
+                dtype=_FRAME_DTYPES[code],
+                device=device,
+            )
+            dist.recv(out, src, group=comm)
+            return out
+
+        def send_tensor(value, dst):
+            header = torch.tensor(
+                [value.size(2), _FRAME_DTYPES.index(value.dtype)],
+                dtype=torch.int64,
+                device=device,
+            )
+            dist.send(header, dst, group=comm)
+            dist.send(value.contiguous(), dst, group=comm)
+
         if rank == 0:
+            if batch.block_idx == 0:
+                self._pipeline0 = {"latent": None, "received": 0, "sent": 0}
+                if decode_rank0:
+                    self.vae.reset_decode_state()
+            state = self._pipeline0
             if not flush:
                 (window,) = extra.pop("windows")
                 dist.send(window.float().contiguous(), ranks[1], group=comm)
                 audio_ref = extra["audio_ref"].to(device, torch.float32).contiguous()
                 dist.send(audio_ref, ranks[1], group=comm)
-            # The first chunk has no refined window yet: emit zero frames.
+                state["sent"] += 1
+            # No refined window is ready yet: emit zero frames.
             frames = torch.empty(
                 (1, 3, 0, batch.height, batch.width), dtype=torch.float32, device=device
             )
-            if batch.block_idx > 0:
-                header = torch.empty(2, dtype=torch.int64, device=device)
-                dist.recv(header, ranks[1], group=comm)
-                count, code = header.tolist()
-                frames = torch.empty(
-                    (1, 3, count, batch.height, batch.width),
-                    dtype=_FRAME_DTYPES[code],
-                    device=device,
-                )
-                dist.recv(frames, ranks[1], group=comm)
+            if decode_rank0:
+                if state["latent"] is not None:
+                    frames = marked_video(
+                        self.vae.decode_chunk(state["latent"], fast=fast)
+                    )
+                    state["latent"] = None
+                if state["received"] < state["sent"] and batch.block_idx > 0:
+                    state["latent"] = recv_tensor(
+                        (48, batch.height // 16, batch.width // 16), ranks[1]
+                    )
+                    state["received"] += 1
+            elif batch.block_idx > 0:
+                frames = recv_tensor((3, batch.height, batch.width), ranks[1])
             batch.num_frames = frames.size(2)
             return OutputBatch(output=frames, fps=24, metrics=batch.metrics)
 
-        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         extra.pop("windows", None)
-        frames = None
         with self.use_declared_component(
             component_name="transformer_2", module=self.model
         ):
             manager = self._component_residency_manager
-            if manager is not None:
+            if manager is not None and not decode_rank0:
                 manager.ensure_ready(
                     self._declared_component_use(component_name="vae"), module=self.vae
                 )
@@ -687,18 +723,16 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                     "pending": None,
                 }
             state = self._pipeline
+            result = None
             if state["pending"] is not None:
                 window, audio_ref, block = state["pending"]
                 req = ViduS3AvatarRefinerRequest(
                     window, audio_ref, state["reference"], state["start"], seed
                 )
                 with set_forward_context(block, None, batch, quality=batch.quality):
-                    z = self.model.infer(req)
-                frames = marked_video(
-                    self.vae.decode_chunk(
-                        z, fast=quality_allows(batch.quality, "lossless")
-                    )
-                )
+                    result = self.model.infer(req)
+                if not decode_rank0:
+                    result = marked_video(self.vae.decode_chunk(result, fast=fast))
                 state["start"] += window.size(2)
             state["pending"] = None
             if not flush:
@@ -712,13 +746,8 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                 audio_ref = torch.empty((1, 64, 25), dtype=torch.float32, device=device)
                 dist.recv(audio_ref, ranks[0], group=comm)
                 state["pending"] = (window, audio_ref, batch.block_idx)
-            if frames is not None:
-                code = _FRAME_DTYPES.index(frames.dtype)
-                header = torch.tensor(
-                    [frames.size(2), code], dtype=torch.int64, device=device
-                )
-                dist.send(header, ranks[0], group=comm)
-                dist.send(frames.contiguous(), ranks[0], group=comm)
+            if result is not None:
+                send_tensor(result, ranks[0])
         batch.num_frames = 0
         return OutputBatch(output=None, fps=24, metrics=batch.metrics)
 
