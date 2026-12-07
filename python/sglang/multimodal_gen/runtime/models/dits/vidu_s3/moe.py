@@ -645,23 +645,25 @@ class MoEBlock(ViduS3BackboneBlock):
             self.a_mlp = MLP(hidden, condition_ffn, tp_group, slices)
         VIDU_S3_FUSED_OPS.mark(self)
 
-    def _fused(self, x: Tensor) -> bool:
+    def _fused(self, *tensors: Tensor | None) -> bool:
+        # BF16-only kernels: Pro keeps its video residual in FP32, which they
+        # would round, so every operand must be BF16.
         return bool(
             getattr(self, "_sgl_vidu_s3_fused_ops_enabled", False)
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
+            and tensors[0].is_cuda
+            and all(t is None or t.dtype == torch.bfloat16 for t in tensors)
         )
 
     def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
         """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
-        if self._fused(x):
+        if self._fused(x, scale, residual):
             return vidu_dense_rms_affine(x, scale, residual)
         out = self.norm(x) * scale
         return out if residual is None else residual + out
 
     def _residual_then_scaled(self, update, gate, residual, next_scale):
         """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
-        if self._fused(update):
+        if self._fused(update, gate, residual, next_scale):
             return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
         residual = residual + self.norm(update) * gate
         return residual, self.norm(residual) * next_scale

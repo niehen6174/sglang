@@ -87,12 +87,16 @@ class StepKV(NamedTuple):
     end: int
 
 
-def fused_ops(module: nn.Module, x: Tensor) -> bool:
-    """The lossless VIDU_S3_FUSED_OPS kernels apply (mounted per request)."""
+def fused_ops(module: nn.Module, *tensors: Tensor | None) -> bool:
+    """The lossless VIDU_S3_FUSED_OPS kernels apply (mounted per request).
+
+    They read and write BF16 only, so every operand must be BF16: an FP32
+    residual or scale would otherwise be rounded where eager promotes.
+    """
     return bool(
         getattr(module, "_sgl_vidu_s3_fused_ops_enabled", False)
-        and x.is_cuda
-        and x.dtype == torch.bfloat16
+        and tensors[0].is_cuda
+        and all(t is None or t.dtype == torch.bfloat16 for t in tensors)
     )
 
 
@@ -605,13 +609,13 @@ class DenseBlock(ViduS3BackboneBlock):
 
     def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
         """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
-        if fused_ops(self, x):
+        if fused_ops(self, x, scale, residual):
             return vidu_dense_rms_affine(x, scale, residual)
         return self.norm.scaled(x, scale, residual)
 
     def _residual_then_scaled(self, update, gate, residual, next_scale):
         """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
-        if fused_ops(self, update):
+        if fused_ops(self, update, gate, residual, next_scale):
             return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
         residual = self.norm.scaled(update, gate, residual)
         return residual, self.norm.scaled(residual, next_scale)
