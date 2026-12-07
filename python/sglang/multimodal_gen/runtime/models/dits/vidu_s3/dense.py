@@ -96,13 +96,6 @@ def fused_ops(module: nn.Module, x: Tensor) -> bool:
     )
 
 
-def rotary_rows(phases: RotaryPhases, start: int, count: int) -> RotaryPhases:
-    if phases.cos.shape[0] == 1:
-        return phases
-    end = start + count
-    return RotaryPhases(phases.cos[start:end], phases.sin[start:end], phases.widths)
-
-
 def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
     """Concatenate KV blocks along tokens, rotating the keys that carry phases.
 
@@ -132,13 +125,14 @@ def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
 
 def rotated_history(
     history: list[KV], phases: RotaryPhases
-) -> list[tuple[KV, RotaryPhases]]:
-    """Pair each history chunk with its rows of a table built for all of them."""
-    blocks, start = [], 0
-    for kv in history:
-        blocks.append((kv, rotary_rows(phases, start, kv.key.shape[0])))
-        start += kv.key.shape[0]
-    return blocks
+) -> list[tuple[KV, RotaryPhases | None]]:
+    """The history as one block, its keys rotated by a table built for all chunks.
+
+    RoPE is per token, so one rotation over the concatenated chunks gives the
+    same values as one per chunk, with one launch instead of one per chunk.
+    """
+    key = apply_rotary(torch.cat([kv.key for kv in history]), phases)
+    return [(KV(key, torch.cat([kv.value for kv in history])), None)]
 
 
 class RMSNorm(nn.Module):
