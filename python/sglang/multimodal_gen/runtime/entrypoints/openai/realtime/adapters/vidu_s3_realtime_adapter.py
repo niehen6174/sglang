@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.realtime_adapter 
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
     VIDU_REALTIME_CHUNK_BYTES,
     VIDU_REALTIME_CHUNK_FRAMES,
+    VIDU_REALTIME_FLUSH_CONDITION,
     VIDU_REALTIME_PCM_CONDITION,
 )
 
@@ -61,6 +62,8 @@ class ViduS3RealtimeState:
         self.ended = False
         self.available = asyncio.Event()
         self.latest_event_id: int | None = None
+        # The two-GPU pipeline emits each window one chunk late.
+        self.pipelined = False
 
     def clear(self) -> None:
         self.buffer.clear()
@@ -90,6 +93,8 @@ class ViduS3RealtimeState:
                 (bytes(self.buffer).ljust(VIDU_REALTIME_CHUNK_BYTES, b"\0"), None)
             )
             self.buffer.clear()
+        if self.pipelined:
+            self.chunks.append((None, None))
         self.ended = True
         self.available.set()
 
@@ -129,6 +134,12 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
         )
         state = self._state(session)
         state.clear()
+        import os
+
+        state.pipelined = (
+            os.environ.get("VIDU_RT_PIPELINE") == "1"
+            and get_global_server_args().num_gpus == 2
+        )
         if not isinstance(request.prompt, str) or not request.prompt.strip():
             raise ValueError("Vidu S3 Avatar needs a nonempty prompt")
         state.caption = request.prompt
@@ -186,10 +197,10 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
         state.latest_event_id = event_id
         if state.ended and not state.chunks and session.request is not None:
             session.request.max_chunks = chunk.index + 1
-        return RealtimeChunkInputs(
-            prompt=state.caption,
-            condition_inputs={VIDU_REALTIME_PCM_CONDITION: pcm},
-        )
+        inputs = {VIDU_REALTIME_PCM_CONDITION: pcm}
+        if pcm is None:
+            inputs = {VIDU_REALTIME_PCM_CONDITION: b"", VIDU_REALTIME_FLUSH_CONDITION: True}
+        return RealtimeChunkInputs(prompt=state.caption, condition_inputs=inputs)
 
     def build_sampling_params(
         self,

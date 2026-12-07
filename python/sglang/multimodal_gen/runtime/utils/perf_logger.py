@@ -365,6 +365,8 @@ class StageProfiler:
             self.logger.info(
                 f"[{self.stage_name}] finished in {execution_time_s:.4f} seconds",
             )
+            if os.environ.get("VIDU_TIMING"):
+                print("STAGE %s %.3f %.1f" % (self.stage_name, time.perf_counter() % 1000, execution_time_s * 1e3), flush=True)
 
         if self.prometheus is not None:
             self.prometheus.observe_stage(self.stage_name, execution_time_s)

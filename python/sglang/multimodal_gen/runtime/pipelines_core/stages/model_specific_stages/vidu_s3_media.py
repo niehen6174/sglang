@@ -603,6 +603,8 @@ def marked_video(frames: torch.Tensor) -> torch.Tensor:
 
 # The live engine receives 0.5 s of 24 kHz mono PCM per chunk.
 VIDU_REALTIME_PCM_CONDITION = "vidu_s3_pcm"
+# With the two-GPU pipeline, a last chunk without audio emits the final window.
+VIDU_REALTIME_FLUSH_CONDITION = "vidu_s3_flush"
 VIDU_REALTIME_INPUT_RATE = 24000
 VIDU_REALTIME_CHUNK_BYTES = VIDU_REALTIME_INPUT_RATE  # 12000 int16 samples
 VIDU_REALTIME_AUDIO_RATE = 48000

@@ -20,6 +20,33 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 )
 
 
+def realtime_pipeline_enabled() -> bool:
+    """Two-GPU stage pipeline: rank 0 runs the backbone, rank 1 the refiner/decoder.
+
+    Each model then runs whole on its own GPU instead of split across the pair.
+    """
+    import os
+
+    return (
+        os.environ.get("VIDU_RT_PIPELINE") == "1"
+        and get_replica_group().world_size == 2
+    )
+
+
+_SELF_GROUP = None
+
+
+def _self_group():
+    """A one-rank process group, so split encode/decode runs whole on this GPU."""
+    global _SELF_GROUP
+    if _SELF_GROUP is None:
+        import torch.distributed as dist
+
+        groups = [dist.new_group([r]) for r in range(dist.get_world_size())]
+        _SELF_GROUP = groups[dist.get_rank()]
+    return _SELF_GROUP
+
+
 class ViduS3TransformerLoader(ComponentLoader):
     expected_library = "diffusers"
 
@@ -73,6 +100,8 @@ class ViduS3TransformerLoader(ComponentLoader):
             kwargs["tp_group"] = (
                 get_tp_group() if get_tp_group().world_size > 1 else None
             )
+            if realtime_pipeline_enabled():
+                group, kwargs["tp_group"] = None, None
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
         if task == "avatar":
@@ -108,7 +137,11 @@ class ViduS3VAELoader(ComponentLoader):
         return ViduS3VideoCodec(
             teacher,
             root / "lightvae/decoder.safetensors",
-            get_decode_parallel_group_coordinator().device_group,
+            (
+                _self_group()
+                if realtime_pipeline_enabled()
+                else get_decode_parallel_group_coordinator().device_group
+            ),
             config.vae_config,
             encode_dtype=PRECISION_TO_TYPE[config.vae_precision],
             decode_dtype=PRECISION_TO_TYPE[
