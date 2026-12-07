@@ -482,7 +482,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             from torch.profiler import ProfilerActivity, profile
 
             torch.cuda.synchronize()
-            ViduS3BackboneStage._profiler = profile(activities=[ProfilerActivity.CUDA])
+            ViduS3BackboneStage._profiler = profile(activities=[ProfilerActivity.CUDA, ProfilerActivity.CPU], with_stack=bool(os.environ.get("VIDU_PROF_STACK")))
             ViduS3BackboneStage._profiler.__enter__()
         if _prof and batch.block_idx == int(_prof) + 1 and getattr(ViduS3BackboneStage, "_profiler", None):
             torch.cuda.synchronize()
@@ -728,8 +728,17 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                 req = ViduS3AvatarRefinerRequest(
                     window, audio_ref, state["reference"], state["start"], seed
                 )
-                with set_forward_context(block, None, batch, quality=batch.quality):
-                    result = self.model.infer(req)
+                if os.environ.get("VIDU_RT_FAKE_REFINE"):
+                    # Benchmark only: emulate refiners on other GPUs.
+                    first = state["start"] == 0
+                    result = torch.zeros(
+                        (1, 48, 4 if first else 3, height // 16, width // 16),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                else:
+                    with set_forward_context(block, None, batch, quality=batch.quality):
+                        result = self.model.infer(req)
                 if not decode_rank0:
                     result = marked_video(self.vae.decode_chunk(result, fast=fast))
                 result = result.float().contiguous()
@@ -753,6 +762,17 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         # decoder keep their state until the session is released.
         if realtime_pipeline_enabled():
             return self._forward_realtime_pipelined(batch, marked_video)
+        if os.environ.get("VIDU_RT_FAKE_REFINE"):
+            # Benchmark only: measure the backbone side with refiners elsewhere.
+            batch.extra.pop("windows")
+            count = VIDU_REALTIME_CHUNK_FRAMES + (batch.block_idx == 0)
+            frames = torch.zeros(
+                (1, 3, count, batch.height, batch.width),
+                dtype=torch.float32,
+                device=get_local_torch_device(),
+            )
+            batch.num_frames = count
+            return OutputBatch(output=frames, fps=24, metrics=batch.metrics)
         extra = batch.extra
         state = batch.session.get_or_create_state(ViduS3RealtimeState)
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
