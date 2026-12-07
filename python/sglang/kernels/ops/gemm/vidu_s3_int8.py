@@ -604,6 +604,15 @@ def _sm90_module():
     return _SM90_MODULE or None
 
 
+def sm90_gemm_available(device: torch.device) -> bool:
+    """The H200 TMA + WGMMA INT8 GEMM is built and serves this device."""
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (9, 0)
+        and _sm90_module() is not None
+    )
+
+
 def _transposed_weight_scale(weight_scale: Tensor) -> Tensor:
     # [N, groups] -> [groups, N] once per weight; refreshed if offload moves it.
     cached = getattr(weight_scale, "_vidu_s3_sm90_scale_t", None)

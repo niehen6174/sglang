@@ -11,6 +11,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.kernels.ops.gemm.vidu_s3_int8 import sm90_gemm_available
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 from .quantized import Int8Linear
@@ -189,6 +190,9 @@ class GatedMLP(nn.Module):
             and fc1_out.dtype == x.dtype == torch.bfloat16
             and not fc1_out.requires_grad
             and not torch.compiler.is_compiling()
+            # The fused SwiGLU+INT8 path runs the Triton GEMM; on H200 the
+            # unfused FC2 reaches the faster TMA + WGMMA kernel instead.
+            and not sm90_gemm_available(fc1_out.device)
         ):
             out_dtype = torch.float32 if self.tp_group is not None else None
 
