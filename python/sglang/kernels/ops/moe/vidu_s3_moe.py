@@ -513,6 +513,11 @@ def grouped_w4a8_linear(
                 # H200: wider expert output tiles reuse each quantized row block;
                 # INT32 dots and the epilogue are unchanged (bit-identical output).
                 block_n, stages = 128, (2 if padded_k >= 4096 else 3)
+            import os as _os
+
+            block_n = int(_os.environ.get("VIDU_GMM_BN", block_n))
+            stages = int(_os.environ.get("VIDU_GMM_STAGES", stages))
+            gmm_warps = int(_os.environ.get("VIDU_GMM_WARPS", 4))
             col_tiles = triton.cdiv(n, block_n)
             grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
             grouped_matmul[grid](
@@ -532,7 +537,7 @@ def grouped_w4a8_linear(
                 block_n,
                 128,
                 EXACT_BF16_DOT=exact_bf16_dot,
-                num_warps=4,
+                num_warps=gmm_warps,
                 num_stages=stages,
                 enable_fp_fusion=False,
             )

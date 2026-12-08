@@ -14,6 +14,13 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+import os as _os
+
+_QUANTIZED_QKV_GATHER = _os.environ.get("VIDU_PRO_QGATHER") == "1"
+_QUANTIZED_MOE_GATHER = _os.environ.get("VIDU_PRO_MOE_QGATHER") == "1"
+_QUANTIZED_MOE_SCATTER = _os.environ.get("VIDU_PRO_MOE_QSCATTER") == "1"
+_KV_BUFFERS = _os.environ.get("VIDU_PRO_KVBUF") == "1"
+
 from sglang.kernels.ops.attention.vidu_s3_rope import (
     RotaryPhases,
     apply_rotary,
@@ -184,7 +191,9 @@ class Router(nn.Module):
         features = F.gelu(self.proj(x))
         logits = F.linear(features.float(), self.gate.weight.float())
         if self.tp_group is not None:
-            dist.all_reduce(logits, group=self.tp_group)
+            dist.all_reduce(
+                logits, group=getattr(self, "overlap_group", None) or self.tp_group
+            )
         scores = logits.sigmoid()
         indices = (scores + self.expert_bias).topk(self.top_k, dim=-1).indices
         weights = scores.gather(-1, indices)
@@ -221,13 +230,108 @@ class MoE(nn.Module):
         shuffle_weighted_sum(values, output, routing.reverse_indices, weights)
         return output
 
+    def _reduce_scatter_int8(self, partial: Tensor, size: int) -> Tensor:
+        """Reduce-scatter the expert partial sums with per-row INT8 slices on
+        the wire (all-to-all, then an FP32 sum in rank order). Lossy; opt-in
+        through VIDU_PRO_MOE_QSCATTER=1."""
+        from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_quantize_rows
+
+        ones = getattr(self, "_unit_smooth", None)
+        if ones is None or ones.device != partial.device or ones.numel() != partial.shape[-1]:
+            ones = self._unit_smooth = torch.ones(
+                partial.shape[-1], device=partial.device, dtype=torch.float32
+            )
+        with torch.cuda.device(partial.device):
+            rows, scale = w4a8_quantize_rows(partial.contiguous(), ones)
+        got_rows = torch.empty_like(rows)
+        got_scale = torch.empty_like(scale)
+        dist.all_to_all_single(got_rows, rows, group=self.tp_group)
+        dist.all_to_all_single(got_scale, scale, group=self.tp_group)
+        local = rows.shape[0] // size
+        values = got_rows.view(size, local, -1).float() * got_scale.view(size, local, 1)
+        return values.sum(0).to(partial.dtype)
+
+    def _gather_int8(self, x: Tensor, size: int) -> Tensor:
+        """All-gather the expert input as per-token INT8 rows and FP32 scales
+        (half the bytes of BF16). Lossy: the experts quantize again with their
+        own smoothing. Opt-in through VIDU_PRO_MOE_QGATHER=1."""
+        from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_quantize_rows
+
+        ones = getattr(self, "_unit_smooth", None)
+        if ones is None or ones.device != x.device or ones.numel() != x.shape[-1]:
+            ones = self._unit_smooth = torch.ones(
+                x.shape[-1], device=x.device, dtype=torch.float32
+            )
+        with torch.cuda.device(x.device):
+            rows, scale = w4a8_quantize_rows(x.contiguous(), ones)
+        all_rows = rows.new_empty((size * rows.shape[0], rows.shape[1]))
+        all_scale = scale.new_empty((size * scale.shape[0],))
+        dist.all_gather_into_tensor(all_rows, rows, group=self.tp_group)
+        dist.all_gather_into_tensor(all_scale, scale, group=self.tp_group)
+        return (all_rows.float() * all_scale[:, None]).to(x.dtype)
+
+    def _forward_overlapped(self, x: Tensor, splits: int) -> Tensor:
+        """Sequence-parallel MoE in token slices whose all-gather and
+        reduce-scatter run on their own communicators, overlapping the experts
+        of the neighbouring slices. Each token's result is unchanged: routing,
+        experts and the weighted sum are per token."""
+        gather_group, scatter_group = self.overlap_groups
+        size = dist.get_world_size(gather_group)
+        parts = [part.contiguous() for part in x.tensor_split(splits)]
+        pending = []
+        for part in parts:
+            full = part.new_empty((size * part.shape[0], *part.shape[1:]))
+            work = dist.all_gather_into_tensor(
+                full, part, group=gather_group, async_op=True
+            )
+            pending.append((work, full))
+        outputs, scatters = [], []
+        for (work, full), part in zip(pending, parts):
+            work.wait()
+            weights, indices = self.router(full)
+            partial = self._run_experts(full, weights, indices)
+            out = partial.new_empty(part.shape[0], *partial.shape[1:])
+            scatters.append(
+                dist.reduce_scatter_tensor(
+                    out, partial.contiguous(), group=scatter_group, async_op=True
+                )
+            )
+            outputs.append(out)
+        for work in scatters:
+            work.wait()
+        return torch.cat(outputs)
+
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
-        if counts is not None:
+        splits = getattr(self, "overlap_splits", 0)
+        if (
+            splits > 1
+            and counts is not None
+            and min(counts) == max(counts)
+            and counts[0] >= splits
+        ):
+            return self._forward_overlapped(x, splits)
+        if (
+            counts is not None
+            and _QUANTIZED_MOE_GATHER
+            and self.tp_group is not None
+            and min(counts) == max(counts)
+            and counts[0] > 0
+        ):
+            x = self._gather_int8(x, len(counts))
+        elif counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
         if len(x) == 0:
             return x
         weights, indices = self.router(x)
         partial = self._run_experts(x, weights, indices)
+        if (
+            counts is not None
+            and _QUANTIZED_MOE_SCATTER
+            and self.tp_group is not None
+            and min(counts) == max(counts)
+            and counts[0] > 0
+        ):
+            return self._reduce_scatter_int8(partial, len(counts))
         if counts is not None:
             return reduce_scatter_sequence(partial, counts, self.tp_group)
         if self.tp_group is not None:
@@ -400,6 +504,109 @@ class MoEAttention(nn.Module):
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
 
+    def _avatar_kv_buffers(self, history, pos, identity, reference_kv, keys, values):
+        """Per-chunk key/value buffers: the normalized, rotated history (and
+        cached reference keys) are written once per chunk, and each step only
+        copies its own tokens into the tail. The attention sees the same rows
+        in the same order as the concatenation it replaces."""
+        k, ak, ck = keys
+        tail_len = sum(t.shape[0] for t in keys)
+        audio_tail_len = ak.shape[0] + ck.shape[0]
+        key = (
+            tuple(id(t) for entry in history for t in entry),
+            None if reference_kv is None else (id(reference_kv[0]), id(reference_kv[1])),
+            tail_len,
+            audio_tail_len,
+            k.shape[1:],
+            # History positions start at 0: their length fixes their values.
+            (tuple(pos.history_video.cos.shape), tuple(pos.history_audio.cos.shape)) if history else None,
+        )
+        cache = getattr(self, "_kv_buffer_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        video_prefix_k, video_prefix_v, audio_prefix_k, audio_prefix_v = [], [], [], []
+        if history:
+            hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+            video_prefix_k.append(
+                apply_rotary(self.k_layernorm(hk), pos.history_video) + identity
+            )
+            video_prefix_v.append(hv)
+            hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
+            video_prefix_k.append(hak)
+            video_prefix_v.append(hav)
+            audio_prefix_k.append(hak)
+            audio_prefix_v.append(hav)
+        if reference_kv is not None:
+            video_prefix_k.append(reference_kv[0])
+            video_prefix_v.append(reference_kv[1])
+
+        def build(prefix, tail, like):
+            n = sum(t.shape[0] for t in prefix)
+            buf = like.new_empty((n + tail, *like.shape[1:]))
+            start = 0
+            for t in prefix:
+                buf[start : start + t.shape[0]].copy_(t)
+                start += t.shape[0]
+            return buf, n
+
+        vk, v_tail = build(video_prefix_k, tail_len, k)
+        vv, _ = build(video_prefix_v, tail_len, values[0])
+        ak_buf, a_tail = build(audio_prefix_k, audio_tail_len, ak)
+        av_buf, _ = build(audio_prefix_v, audio_tail_len, values[1])
+        result = ((vk, vv, v_tail), (ak_buf, av_buf, a_tail))
+        # Keep the keyed tensors alive so their ids stay unique.
+        self._kv_buffer_cache = (key, result, history, reference_kv)
+        return result
+
+    def _gather_quantized_video(self, video, counts):
+        """Gather the video rows for the column-parallel x_qkv as their INT8
+        rows and FP32 row scales instead of BF16: half the bytes on the wire,
+        and the same result, since the row quantization is per row and the
+        column-parallel ranks share the input smoothing."""
+        layer = self.x_qkv
+        if (
+            self.tp_group is None
+            or not _QUANTIZED_QKV_GATHER
+            or not isinstance(layer, W4A8Linear)
+            or layer.slices != 1
+            or layer.bias is not None
+            or min(counts) != max(counts)
+            or counts[0] == 0
+        ):
+            return None
+        from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
+            packed_matmul_into,
+            w4a8_quantize_rows,
+        )
+
+        size = len(counts)
+        with torch.cuda.device(video.device):
+            rows, scale = w4a8_quantize_rows(video.contiguous(), layer.inv_smooth)
+            all_rows = rows.new_empty((size * rows.shape[0], rows.shape[1]))
+            all_scale = scale.new_empty((size * scale.shape[0],))
+            dist.all_gather_into_tensor(all_rows, rows, group=self.tp_group)
+            dist.all_gather_into_tensor(all_scale, scale, group=self.tp_group)
+
+        def project():
+            out = torch.empty(
+                (all_rows.shape[0], layer.weight.shape[0]),
+                device=video.device,
+                dtype=video.dtype,
+            )
+            with torch.cuda.device(video.device):
+                packed_matmul_into(
+                    all_rows,
+                    all_scale,
+                    layer.weight,
+                    layer.group_scale,
+                    layer.channel_scale,
+                    out,
+                    unpacked_weight=layer._get_unpacked_weight(),
+                )
+            return out
+
+        return project
+
     def avatar(
         self,
         video,
@@ -417,12 +624,14 @@ class MoEAttention(nn.Module):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        video = gather_sequence(video, video_counts, self.tp_group)
+        prequantized = self._gather_quantized_video(video, video_counts)
+        if prequantized is None:
+            video = gather_sequence(video, video_counts, self.tp_group)
         audio = gather_sequence(audio, audio_counts, self.tp_group)
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        qkv = self.x_qkv(video)
+        qkv = self.x_qkv(video) if prequantized is None else prequantized()
         q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         aq, raw_ak, av = (
@@ -443,63 +652,82 @@ class MoEAttention(nn.Module):
         k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity
         aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
         ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
-        video_keys, video_values, audio_keys, audio_values = [], [], [], []
-        if history:
-            hk, hv, hak, history_audio_value = (
-                torch.cat(parts) for parts in zip(*history)
+        buffers = None
+        if _KV_BUFFERS and pos.references is None or (_KV_BUFFERS and reference_kv is not None):
+            buffers = self._avatar_kv_buffers(
+                history, pos, identity, reference_kv, (k, ak, ck), (v, av, cv)
             )
-            video_keys.append(
-                apply_rotary(self.k_layernorm(hk), pos.history_video) + identity
+        if buffers is not None:
+            (vk, vv, v_tail), (ak_buf, av_buf, a_tail) = buffers
+            for buf, parts, start in ((vk, (k, ak, ck), v_tail), (vv, (v, av, cv), v_tail),
+                                      (ak_buf, (ak, ck), a_tail), (av_buf, (av, cv), a_tail)):
+                for part in parts:
+                    buf[start : start + part.shape[0]].copy_(part)
+                    start += part.shape[0]
+            ref_out = None
+            out = self.attn(q[None], vk[None], vv[None])
+            video_out = self.x_proj(
+                heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1)
             )
-            video_values.append(hv)
-            hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
-            video_keys.append(hak)
-            video_values.append(history_audio_value)
-            audio_keys.append(hak)
-            audio_values.append(history_audio_value)
-
-        ref_out = None
-        if reference_kv is not None:
-            rk, rv = reference_kv
-            video_keys.append(rk)
-            video_values.append(rv)
-        elif pos.references is not None:
-            ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            refs = gather_sequence(refs, ref_counts, self.tp_group)
-            rq, rk, rv = (
-                x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2)
-            )
-            identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
-            if reference_pending is not None:
-                reference_pending.append((rk, rv))
-            video_keys.append(rk)
-            video_values.append(rv)
-            if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
-                # Keep each image's Q quantization boundary, as in RIST2V.
-                outputs = [
-                    self.attn(query[None], rk[None], rv[None])[0]
-                    for query in rq.split(pos.reference_sizes)
-                ]
-                ref_out = self.x_proj(
-                    heads_to_sequence(
-                        torch.cat(outputs), ref_counts, self.tp_group
-                    ).flatten(1)
+            out = self.attn(aq[None], ak_buf[None], av_buf[None])
+        else:
+            video_keys, video_values, audio_keys, audio_values = [], [], [], []
+            if history:
+                hk, hv, hak, history_audio_value = (
+                    torch.cat(parts) for parts in zip(*history)
                 )
-        video_keys.extend((k, ak, ck))
-        video_values.extend((v, av, cv))
-        audio_keys.extend((ak, ck))
-        audio_values.extend((av, cv))
-        out = self.attn(
-            q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None]
-        )
-        video_out = self.x_proj(
-            heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1)
-        )
-        out = self.attn(
-            aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None]
-        )
+                video_keys.append(
+                    apply_rotary(self.k_layernorm(hk), pos.history_video) + identity
+                )
+                video_values.append(hv)
+                hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
+                video_keys.append(hak)
+                video_values.append(history_audio_value)
+                audio_keys.append(hak)
+                audio_values.append(history_audio_value)
+
+            ref_out = None
+            if reference_kv is not None:
+                rk, rv = reference_kv
+                video_keys.append(rk)
+                video_values.append(rv)
+            elif pos.references is not None:
+                ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
+                refs = gather_sequence(refs, ref_counts, self.tp_group)
+                rq, rk, rv = (
+                    x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2)
+                )
+                identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
+                rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
+                if reference_pending is not None:
+                    reference_pending.append((rk, rv))
+                video_keys.append(rk)
+                video_values.append(rv)
+                if self.c_proj is not None:
+                    rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
+                    # Keep each image's Q quantization boundary, as in RIST2V.
+                    outputs = [
+                        self.attn(query[None], rk[None], rv[None])[0]
+                        for query in rq.split(pos.reference_sizes)
+                    ]
+                    ref_out = self.x_proj(
+                        heads_to_sequence(
+                            torch.cat(outputs), ref_counts, self.tp_group
+                        ).flatten(1)
+                    )
+            video_keys.extend((k, ak, ck))
+            video_values.extend((v, av, cv))
+            audio_keys.extend((ak, ck))
+            audio_values.extend((av, cv))
+            out = self.attn(
+                q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None]
+            )
+            video_out = self.x_proj(
+                heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1)
+            )
+            out = self.attn(
+                aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None]
+            )
         audio_out = reduce_scatter_sequence(
             self.a_proj(out[0].flatten(1)), audio_counts, self.tp_group
         )

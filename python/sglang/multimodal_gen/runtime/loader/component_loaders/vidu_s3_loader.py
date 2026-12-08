@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 
+import os
+
 import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoConfig
@@ -34,9 +36,10 @@ def realtime_pipeline_layout(world_size: int | None = None):
 
     from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
+    variant = get_global_server_args().model_variant or ""
     if os.environ.get("VIDU_RT_PIPELINE") != "1" or not (
-        get_global_server_args().model_variant or ""
-    ).endswith("-mini"):
+        variant.endswith("-mini") or variant.startswith("avatar-pro")
+    ):
         return None
     n = get_replica_group().world_size if world_size is None else world_size
     backbone = int(os.environ.get("VIDU_RT_BACKBONE_GPUS", "1"))
@@ -50,8 +53,27 @@ def realtime_pipeline_enabled() -> bool:
     return realtime_pipeline_layout() is not None
 
 
+def remote_refiner_url() -> str | None:
+    """VIDU_RT_REMOTE_REFINER: realtime windows refine on a separate refiner
+    server (its own GPUs and process group) reached at this websocket URL."""
+    import os
+
+    return os.environ.get("VIDU_RT_REMOTE_REFINER") or None
+
+
+def refiner_only() -> bool:
+    """VIDU_RT_REFINER_ONLY=1: this server refines windows a backbone server sends."""
+    import os
+
+    return os.environ.get("VIDU_RT_REFINER_ONLY") == "1"
+
+
 def realtime_pipeline_lag(world_size: int | None = None) -> int:
     """Chunks between a window's backbone and the chunk that emits its frames."""
+    if remote_refiner_url():
+        import os
+
+        return int(os.environ.get("VIDU_RT_REMOTE_LAG", "3"))
     layout = realtime_pipeline_layout(world_size)
     if layout is None:
         return 0
@@ -79,16 +101,121 @@ def _pipeline_groups():
             if len(backbone_ranks) > 1
             else None
         )
+        # Host-memory transfers get their own gloo group: user tags on the
+        # executor's CPU group could collide with its collectives' tags.
+        host = dist.new_group(ranks, backend="gloo")
+        _, refiner_ranks, _ = realtime_pipeline_layout()
+        refiner = (
+            dist.new_group([ranks[r] for r in refiner_ranks])
+            if len(refiner_ranks) > 1
+            else None
+        )
+        # Extra backbone communicators for the overlapped MoE: gathers,
+        # reduce-scatters and router reductions each get their own stream.
+        overlap = (
+            tuple(dist.new_group([ranks[r] for r in backbone_ranks]) for _ in range(3))
+            if len(backbone_ranks) > 1 and int(os.environ.get("VIDU_PRO_OVERLAP", "0")) > 1
+            else None
+        )
         me = replica.rank_in_group
         _PIPELINE_GROUPS = (
             singles[me],
             backbone if me in backbone_ranks else None,
+            host,
+            refiner if me in refiner_ranks else None,
+            overlap if me in backbone_ranks else None,
         )
     return _PIPELINE_GROUPS
 
 
+def refiner_context_parallel() -> bool:
+    """VIDU_RT_REFINER_CP=1: the refiner ranks refine every window together."""
+    import os
+
+    return os.environ.get("VIDU_RT_REFINER_CP") == "1"
+
+
+def pipeline_host_group():
+    """Gloo group for the pipeline's host-memory transfers."""
+    return _pipeline_groups()[2]
+
+
 def _self_group():
     return _pipeline_groups()[0]
+
+
+class _SageBackboneAttention(torch.nn.Module):
+    """Backbone attention through SageAttention 2 (INT8 QK, FP8 PV), as the
+    reference engine runs it on SM89/SM90/SM120. Lossy; opt-in."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+        self.softmax_scale = getattr(inner, "softmax_scale", None)
+
+    def forward(self, q, k, v, *args, **kwargs):
+        if args or kwargs or q.dtype != torch.bfloat16 or q.dim() != 4:
+            return self.inner(q, k, v, *args, **kwargs)
+        from sageattention import (
+            sageattn_qk_int8_pv_fp8_cuda,
+            sageattn_qk_int8_pv_fp8_cuda_sm90,
+        )
+
+        major, minor = torch.cuda.get_device_capability(q.device)
+        if (major, minor) == (9, 0):
+            return sageattn_qk_int8_pv_fp8_cuda_sm90(
+                q, k, v, tensor_layout="NHD", is_causal=False,
+                qk_quant_gran="per_thread", pv_accum_dtype="fp32+fp32", smooth_k=True,
+                sm_scale=self.softmax_scale,
+            )
+        return sageattn_qk_int8_pv_fp8_cuda(
+            q, k, v, tensor_layout="NHD", is_causal=False,
+            qk_quant_gran="per_thread" if major == 8 else "per_warp",
+            pv_accum_dtype="fp32+fp32", smooth_k=True, smooth_v=False,
+            sm_scale=self.softmax_scale,
+        )
+
+
+def _unpack_w4a8(model, names):
+    """Keep INT8 copies of the named W4A8 projections so they run on the
+    cuBLAS INT8 GEMM (same bits; 4-5x faster than the packed Triton kernel on
+    SM120). Costs N x K bytes per layer."""
+    from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
+        W4A8Linear,
+        _weight_cache_key,
+    )
+
+    total = 0
+    for name, module in model.named_modules():
+        if not isinstance(module, W4A8Linear) or module.slices != 1:
+            continue
+        if "*" not in names and name.rsplit(".", 1)[-1] not in names:
+            continue
+        # Unpacked lazily on the final device: a later move resets the cache.
+        module.force_unpack = True
+        total += module.weight.shape[0] * module.weight.shape[1] * 2
+    print(f"VIDU_W4A8_UNPACK: {total / 2**20:.0f} MiB of INT8 weights for {sorted(names)}", flush=True)
+
+
+def _install_backbone_sage(model):
+    count = 0
+    for module in model.modules():
+        attn = getattr(module, "attn", None)
+        if attn is not None and type(attn).__name__ == "LocalAttention":
+            module.attn = _SageBackboneAttention(attn)
+            count += 1
+    print(f"VIDU_PRO_SAGE: {count} backbone attention sites use SageAttention", flush=True)
+
+
+class _AbsentModel(torch.nn.Module):
+    """Placeholder for a DiT that this pipeline rank never runs."""
+
+    def reset(self, *args, **kwargs):
+        return None
+
+    def release(self, *args, **kwargs):
+        return None
 
 
 class ViduS3TransformerLoader(ComponentLoader):
@@ -109,7 +236,41 @@ class ViduS3TransformerLoader(ComponentLoader):
         return precision
 
     def load_customized(self, component_model_path, server_args, component_name):
+        if (component_name == "transformer_2" and remote_refiner_url()) or (
+            component_name == "transformer" and refiner_only()
+        ):
+            return _AbsentModel()
+        if realtime_pipeline_enabled():
+            # Each pipeline rank keeps only the DiT its stage runs, so the
+            # backbone and the refiner need not fit on one GPU together.
+            me = get_replica_group().rank_in_group
+            backbone_ranks, refiner_ranks, _ = realtime_pipeline_layout()
+            if (component_name == "transformer" and me not in backbone_ranks) or (
+                component_name == "transformer_2" and me not in refiner_ranks
+            ):
+                return _AbsentModel()
         model = self._build(component_model_path, server_args, component_name)
+        if component_name == "transformer" and os.environ.get("VIDU_PRO_SAGE") == "1":
+            _install_backbone_sage(model)
+        unpack = os.environ.get("VIDU_W4A8_UNPACK")
+        if component_name == "transformer" and unpack:
+            _unpack_w4a8(model, set(unpack.split(",")))
+        splits = int(os.environ.get("VIDU_PRO_OVERLAP", "0"))
+        if (
+            component_name == "transformer"
+            and splits > 1
+            and realtime_pipeline_enabled()
+            and _pipeline_groups()[4] is not None
+        ):
+            gather, scatter, router = _pipeline_groups()[4]
+            count = 0
+            for module in model.modules():
+                if type(module).__name__ == "MoE" and module.tp_group is not None:
+                    module.overlap_splits = splits
+                    module.overlap_groups = (gather, scatter)
+                    module.router.overlap_group = router
+                    count += 1
+            print(f"VIDU_PRO_OVERLAP: {count} MoE layers in {splits} slices", flush=True)
         if self.component_load_precision(server_args, component_name) == "bf16":
             # Approximate: dense BF16 weights and unquantized activations
             # instead of the checkpoint's groupwise W8A8 projections.
@@ -149,8 +310,17 @@ class ViduS3TransformerLoader(ComponentLoader):
                 # several); the refiner runs whole on each refiner rank.
                 kwargs["tp_group"] = None
                 group = (
-                    _pipeline_groups()[1] if component_name == "transformer" else None
+                    _pipeline_groups()[1]
+                    if component_name == "transformer"
+                    else (_pipeline_groups()[3] if refiner_context_parallel() else None)
                 )
+        elif realtime_pipeline_enabled():
+            # Pro: the MoE backbone is tensor-parallel over the backbone ranks.
+            group = (
+                _pipeline_groups()[1]
+                if component_name == "transformer"
+                else (_pipeline_groups()[3] if refiner_context_parallel() else None)
+            )
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
         if task == "avatar":

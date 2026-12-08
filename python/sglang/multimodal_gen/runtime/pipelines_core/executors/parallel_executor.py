@@ -30,6 +30,24 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+def _stage_barrier(batch, group):
+    """Barrier between stages.
+
+    A realtime session on the Vidu S3 stage pipeline syncs CPUs only: a device
+    barrier would make every chunk wait for the slowest rank's GPU work (one
+    refiner window), serializing the pipelined refiners.
+    """
+    import os
+
+    if (
+        os.environ.get("VIDU_RT_CPU_BARRIER") == "1"
+        and getattr(batch, "session", None) is not None
+    ):
+        torch.distributed.barrier(group=group.cpu_group)
+        return
+    torch.distributed.barrier()
+
+
 def _move_value_to_local_device(value, device: torch.device):
     if isinstance(value, torch.Tensor):
         if value.device.type == "cpu":
@@ -110,7 +128,7 @@ class ParallelExecutor(PipelineExecutor):
                             run_stage,
                             use_nvtx,
                         )
-                    torch.distributed.barrier()
+                    _stage_barrier(batch, group)
 
                 elif paradigm == StageParallelismType.CFG_PARALLEL:
                     local_batch = batch
@@ -154,7 +172,7 @@ class ParallelExecutor(PipelineExecutor):
                         use_nvtx,
                     )
 
-                    torch.distributed.barrier()
+                    _stage_barrier(batch, group)
 
                 elif paradigm == StageParallelismType.REPLICATED:
                     batch = self._run_stage_with_executor_hooks(
@@ -208,7 +226,7 @@ class ParallelExecutor(PipelineExecutor):
                         if stage.relocate_broadcast_batch:
                             batch = _relocate_batch_to_local_device(batch)
 
-                    torch.distributed.barrier()
+                    _stage_barrier(batch, group)
                 # every rank is back here, whichever ranks ran the stage
                 self._check_peer_waits(stage)
             raise_if_cancelled(requests)

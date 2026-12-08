@@ -290,7 +290,9 @@ class W4A8Linear(nn.Module):
                 * padded_k
                 * (2 if target_dtype == torch.bfloat16 else 1)
             )
-            if _can_cache_derived_weight(self.weight, extra_bytes):
+            if getattr(self, "force_unpack", False) or _can_cache_derived_weight(
+                self.weight, extra_bytes
+            ):
                 self._unpacked_weight = unpack_w4a8_weight(
                     self.weight, self.group_scale, dtype=target_dtype
                 )

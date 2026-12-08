@@ -53,6 +53,13 @@ PROMPT_EVENT_KIND = "prompt"
 END_EVENT_KIND = "end"
 
 
+def _chunk_bytes() -> int:
+    # A refiner-only server takes fixed-size latent payloads instead of PCM.
+    import os
+
+    return int(os.environ.get("VIDU_RT_PAYLOAD_BYTES", VIDU_REALTIME_CHUNK_BYTES))
+
+
 class ViduS3RealtimeState:
     def __init__(self) -> None:
         self.buffer = bytearray()
@@ -80,17 +87,16 @@ class ViduS3RealtimeState:
         if len(pcm) % 2:
             raise ValueError("PCM payload must hold whole int16 samples")
         self.buffer += pcm
-        while len(self.buffer) >= VIDU_REALTIME_CHUNK_BYTES:
-            self.chunks.append(
-                (bytes(self.buffer[:VIDU_REALTIME_CHUNK_BYTES]), event_id)
-            )
-            del self.buffer[:VIDU_REALTIME_CHUNK_BYTES]
+        size = _chunk_bytes()
+        while len(self.buffer) >= size:
+            self.chunks.append((bytes(self.buffer[:size]), event_id))
+            del self.buffer[:size]
         self.available.set()
 
     def end(self) -> None:
         if self.buffer:
             self.chunks.append(
-                (bytes(self.buffer).ljust(VIDU_REALTIME_CHUNK_BYTES, b"\0"), None)
+                (bytes(self.buffer).ljust(_chunk_bytes(), b"\0"), None)
             )
             self.buffer.clear()
         for _ in range(self.pipelined):

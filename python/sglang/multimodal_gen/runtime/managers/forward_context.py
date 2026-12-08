@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
+import threading
 import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
@@ -55,26 +56,36 @@ class ForwardContext:
 
 
 _forward_context: Optional["ForwardContext"] = None
+# Worker threads (the Vidu S3 decoupled refiner) keep their own context.
+_thread_context = threading.local()
+
+
+def _current_context() -> Optional["ForwardContext"]:
+    if threading.current_thread() is threading.main_thread():
+        return _forward_context
+    return getattr(_thread_context, "value", None)
 
 
 def get_forward_context() -> "ForwardContext":
     """Get the current forward context."""
-    assert _forward_context is not None, (
+    context = _current_context()
+    assert context is not None, (
         "Forward context is not set. "
         "Please use `set_forward_context` to set the forward context."
     )
-    return _forward_context
+    return context
 
 
 def get_forward_context_or_none() -> "ForwardContext | None":
-    return _forward_context
+    return _current_context()
 
 
 def request_allows(tier: str) -> bool:
     """Whether the request of this forward pass allows fast paths of ``tier``."""
     # only a request that allows it: many stages set the forward context
     # without forward_batch, and an exact request must still get exact bytes
-    forward_batch = None if _forward_context is None else _forward_context.forward_batch
+    context = _current_context()
+    forward_batch = None if context is None else context.forward_batch
     sampling_params = getattr(forward_batch, "sampling_params", None)
     quality = getattr(sampling_params, "quality", None)
     return quality is not None and quality_allows(quality, tier)
@@ -98,13 +109,22 @@ def set_forward_context(
     Here we can inject common logic for every model forward pass.
     """
     global _forward_context
-    prev_context = _forward_context
-    _forward_context = ForwardContext(
+    context = ForwardContext(
         current_timestep=current_timestep,
         attn_metadata=attn_metadata,
         forward_batch=forward_batch,
         quality=quality,
     )
+    if threading.current_thread() is not threading.main_thread():
+        prev_context = getattr(_thread_context, "value", None)
+        _thread_context.value = context
+        try:
+            yield
+        finally:
+            _thread_context.value = prev_context
+        return
+    prev_context = _forward_context
+    _forward_context = context
 
     try:
         yield

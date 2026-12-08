@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 import json
 from dataclasses import dataclass
@@ -118,14 +119,16 @@ class ViduS3PipelineConfig(PipelineConfig):
             raise ValueError(
                 "Vidu S3 processes one clip per request; use --encoder-parallel fold for sharded text encoding"
             )
-        if variant.endswith("-pro") and (
+        if variant.endswith("-pro") and os.environ.get("VIDU_RT_PIPELINE") != "1" and (
             server_args.num_gpus not in (1, 2, 4)
             or server_args.tp_size not in (None, 1, server_args.num_gpus)
         ):
             raise ValueError(
                 "Vidu S3 Pro runs its four exported weight slices on 1, 2 or 4 GPUs"
             )
-        if variant.endswith("-mini") and server_args.num_gpus not in (1, 2, 4):
+        if variant.endswith("-mini") and server_args.num_gpus not in (1, 2, 4) + (
+            (3, 5, 6, 7, 8) if os.environ.get("VIDU_RT_PIPELINE") == "1" else ()
+        ):
             raise ValueError("Vidu S3 Mini supports one, two, or four GPUs")
 
     def get_model_deployment_config(self):

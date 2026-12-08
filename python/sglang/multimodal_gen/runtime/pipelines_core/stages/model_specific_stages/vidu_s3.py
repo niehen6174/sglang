@@ -51,9 +51,17 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 
 from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
+    pipeline_host_group,
     realtime_pipeline_enabled,
+    refiner_context_parallel,
+    realtime_pipeline_lag,
     realtime_pipeline_layout,
+    refiner_only,
+    remote_refiner_url,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 from .vidu_s3_media import (
     _AUDIO_SAMPLE_RATE,
@@ -255,6 +263,12 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
         ):
             # Refiner ranks receive the DAC tokens with each window.
             return batch
+        if refiner_only():
+            window, audio_ref = _unpack_window_payload(
+                bytes(batch.condition_inputs.get(VIDU_REALTIME_PCM_CONDITION))
+            )
+            batch.extra["rt_window"], batch.extra["audio_ref"] = window, audio_ref
+            return batch
         state = batch.session.get_or_create_state(ViduS3RealtimeState)
         pcm = batch.condition_inputs.get(VIDU_REALTIME_PCM_CONDITION)
         if not isinstance(pcm, (bytes, bytearray)):
@@ -417,6 +431,21 @@ class ViduS3VisualEncodingStage(PipelineStage):
 _REFINE_STAGE = [None]
 
 
+class _HostRecv:
+    """A host-memory receive; wait() lands it in its device tensor."""
+
+    def __init__(self, work, cpu, device_value):
+        self.work, self.cpu, self.device_value = work, cpu, device_value
+
+    def wait(self):
+        if self.work is not None:
+            self.work.wait()
+            if self.device_value is not None:
+                self.device_value.copy_(self.cpu)
+            self.work = None
+        return True
+
+
 def _offline_layout(batch):
     """(windows, LR frames of window j, decoded frames of window j) offline."""
     if batch.audio_path:
@@ -547,7 +576,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             torch.cuda.synchronize()
             ViduS3BackboneStage._profiler.__exit__(None, None, None)
             ViduS3BackboneStage._profiler.export_chrome_trace(
-                "/data/wenhao/vidu/prof/chunk_r%d.json" % get_replica_group().rank_in_group
+                os.environ.get("VIDU_PROF_DIR", "/root/vidu/prof") + "/chunk_r%d.json" % get_replica_group().rank_in_group
             )
             ViduS3BackboneStage._profiler = None
         if batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION) or (
@@ -556,6 +585,9 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             for key in ("speech_cond", "head_audio_ref", "head_speech_cond"):
                 extra.pop(key, None)
             extra["windows"] = None
+            return batch
+        if refiner_only():
+            extra["windows"] = [extra.pop("rt_window").to(get_local_torch_device())]
             return batch
         state = batch.session.get_or_create_state(ViduS3RealtimeState)
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
@@ -594,7 +626,12 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
             ):
                 outputs.append(
                     self.model.infer(
-                        decode, on_step=lambda: self.check_cancelled(batch)
+                        decode,
+                        # The cancel check is a collective over every rank;
+                        # the pipeline's refiner ranks skip the backbone.
+                        on_step=None
+                        if realtime_pipeline_enabled()
+                        else lambda: self.check_cancelled(batch),
                     )
                 )
         extra["windows"] = [torch.cat(outputs, dim=2)]
@@ -710,6 +747,156 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
 _FRAME_DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 
 
+
+# ---------------------------------------------------------------------------
+# Split realtime serving: a backbone server and a refiner server, each with
+# its own GPUs and process group, as in the reference engine. The backbone
+# server's rank 0 streams each window (with its DAC tokens) to a refiner-only
+# server's realtime session and returns the frames it gets back, a fixed
+# number of chunks later. Nothing crosses between the two NCCL worlds.
+# ---------------------------------------------------------------------------
+
+_PAYLOAD_MAGIC = 0x56445333  # "VDS3"
+
+
+def _pack_window_payload(window: torch.Tensor, audio_ref: torch.Tensor) -> bytes:
+    import numpy as np
+
+    _, _, frames, h, w = window.shape
+    header = np.array([_PAYLOAD_MAGIC, frames, h, w], dtype="<i4").tobytes()
+    body = window.float().contiguous().cpu().numpy().astype("<f4").tobytes()
+    audio = audio_ref.float().contiguous().cpu().numpy().astype("<f4").tobytes()
+    payload = header + body + audio
+    size = int(os.environ.get("VIDU_RT_REMOTE_PAYLOAD_BYTES", len(payload)))
+    if len(payload) > size:
+        raise ValueError(f"window payload {len(payload)} B exceeds {size} B")
+    return payload.ljust(size, b"\0")
+
+
+def _unpack_window_payload(payload: bytes):
+    import numpy as np
+
+    magic, frames, h, w = np.frombuffer(payload[:16], dtype="<i4").tolist()
+    if magic != _PAYLOAD_MAGIC:
+        raise ValueError("Vidu S3 refiner payload has a bad header")
+    n = 48 * frames * h * w
+    window = torch.from_numpy(
+        np.frombuffer(payload[16 : 16 + 4 * n], dtype="<f4").copy()
+    ).view(1, 48, frames, h, w)
+    audio = torch.from_numpy(
+        np.frombuffer(payload[16 + 4 * n : 16 + 4 * n + 4 * 64 * 25], dtype="<f4").copy()
+    ).view(1, 64, 25)
+    return window, audio
+
+
+class _RemoteRefiner:
+    """Websocket client of a refiner-only server, run on its own event loop."""
+
+    def __init__(self, url: str):
+        import asyncio
+        import threading
+
+        self.url = url
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True, name="vidu-remote").start()
+        self.ws = None
+        self.frames = None
+
+    def _run(self, coro):
+        import asyncio
+
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def start(self, init: dict):
+        import queue
+
+        self.frames = queue.Queue()
+        self._run(self._start(init, self.frames)).result()
+
+    async def _start(self, init, frames):
+        import asyncio
+
+        import msgspec
+        import websockets
+
+        if self.ws is not None:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+        self.ws = await websockets.connect(self.url, max_size=1 << 31)
+        await self.ws.send(msgspec.msgpack.encode(init))
+        asyncio.ensure_future(self._read(self.ws, frames))
+
+    async def _read(self, ws, frames):
+        import msgspec
+        import websockets
+
+        pending, parts = None, []
+        try:
+            while True:
+                msg = await ws.recv()
+                header = payload = None
+                if pending is not None and isinstance(msg, (bytes, bytearray)):
+                    try:
+                        decoded = msgspec.msgpack.decode(msg)
+                    except Exception:
+                        decoded = None
+                    if isinstance(decoded, dict):
+                        msg_dict = decoded
+                    else:
+                        header, payload, pending = pending, bytes(msg), None
+                        msg_dict = None
+                else:
+                    msg_dict = msgspec.msgpack.decode(msg)
+                if header is None:
+                    if not isinstance(msg_dict, dict):
+                        continue
+                    kind = msg_dict.get("type")
+                    if kind == "frame_batch_header":
+                        pending = msg_dict
+                        continue
+                    if kind == "error":
+                        frames.put(RuntimeError(str(msg_dict.get("content"))))
+                        return
+                    if kind != "frame_batch":
+                        continue
+                    header, payload = msg_dict, msg_dict["payload"]
+                parts.append(payload)
+                if header.get("is_final_frame_batch", True):
+                    frames.put((header["width"], header["height"], b"".join(parts)))
+                    parts = []
+        except websockets.ConnectionClosed:
+            pass
+        except Exception as exc:  # surface reader failures to the caller
+            frames.put(exc)
+
+    def send(self, payload: bytes, index: int):
+        import msgspec
+
+        message = msgspec.msgpack.encode(
+            {"type": "event", "kind": "audio", "payload": {"pcm": payload}, "event_id": index}
+        )
+        self._run(self.ws.send(message))
+
+    def end(self):
+        import msgspec
+
+        if self.ws is not None:
+            self._run(self.ws.send(msgspec.msgpack.encode({"type": "event", "kind": "end"})))
+
+    def next_frames(self, timeout: float = 120.0) -> torch.Tensor:
+        import numpy as np
+
+        item = self.frames.get(timeout=timeout)
+        if isinstance(item, BaseException):
+            raise RuntimeError("Vidu S3 remote refiner failed") from item
+        width, height, raw = item
+        pixels = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width, 3)
+        # Already RGB24: the output path passes uint8 frames through unchanged.
+        return torch.from_numpy(pixels.copy()).permute(3, 0, 1, 2)[None]
+
+
 class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
     attention_component = "transformer_2"
 
@@ -724,6 +911,284 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
             ComponentUse(stage, "transformer_2", allow_prefetch=False),
             ComponentUse(stage, "vae"),
         ]
+
+    # ------------------------------------------------------------------
+    # Decoupled realtime pipeline (VIDU_RT_DECOUPLE=1)
+    #
+    # As in the reference engine, the refiner ranks run their own loop: a
+    # worker thread on each refiner rank, on its own CUDA stream, refines
+    # every window context-parallel over the refiner group, and the decode
+    # rank (the refiner leader) decodes it and returns the frames. Rank 0
+    # only exchanges host-memory messages with the leader on a dedicated gloo
+    # group, so the backbone ranks never wait on refiner GPU work, and the
+    # refiner ranks' main threads do no GPU work per chunk.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decoupled_tag(session, index, kind):
+        return (session << 24) + (index << 4) + kind
+
+    def _decoupled_send_end(self, state):
+        from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
+            pipeline_host_group,
+        )
+
+        group = get_replica_group()
+        _, _, leader = realtime_pipeline_layout()
+        header = torch.tensor([0, state["windows"], 0, 0], dtype=torch.int64)
+        work = dist.isend(
+            header,
+            group.ranks[leader],
+            group=pipeline_host_group(),
+            tag=self._decoupled_tag(state["session"], state["windows"], 0),
+        )
+        state["outgoing"].append((work, header))
+        state["ended"] = True
+
+    def _forward_realtime_remote(self, batch):
+        """Backbone server side of split realtime serving (rank 0 only)."""
+        group = get_replica_group()
+        extra = batch.extra
+        flush = bool(batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION))
+        height, width = batch.height, batch.width
+        chunk = batch.block_idx
+        empty = torch.empty((1, 3, 0, height, width), dtype=torch.uint8)
+        if group.rank_in_group != 0:
+            extra.pop("windows", None)
+            batch.num_frames = 0
+            return OutputBatch(output=None, fps=24, metrics=batch.metrics)
+        remote = getattr(self, "_remote", None)
+        if remote is None:
+            remote = self._remote = _RemoteRefiner(remote_refiner_url())
+        if chunk == 0:
+            path = batch.image_path[0] if isinstance(batch.image_path, list) else batch.image_path
+            with open(path, "rb") as f:
+                portrait = f.read()
+            seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+            init = {
+                "type": "init",
+                "prompt": batch.prompt if isinstance(batch.prompt, str) else str(batch.prompt),
+                "first_frame": portrait,
+                "seed": int(seed),
+                "realtime_output_format": "raw",
+            }
+            if batch.quality:
+                init["quality"] = batch.quality
+            remote.start(init)
+            self._remote_sent = 0
+            self._remote_ended = False
+        if not flush:
+            (window,) = extra.pop("windows")
+            if os.environ.get("VIDU_HASH_WINDOWS"):
+                import hashlib
+
+                print("VIDU_WINDOW", chunk, hashlib.md5(window.float().cpu().numpy().tobytes()).hexdigest()[:12], flush=True)
+            remote.send(_pack_window_payload(window, extra["audio_ref"]), chunk)
+            self._remote_sent += 1
+        else:
+            extra.pop("windows", None)
+            if not self._remote_ended:
+                remote.end()
+                self._remote_ended = True
+        output = empty
+        if chunk - realtime_pipeline_lag() >= 0 and chunk - realtime_pipeline_lag() < self._remote_sent:
+            output = remote.next_frames()
+        batch.num_frames = output.size(2)
+        return OutputBatch(output=output, fps=24, metrics=batch.metrics)
+
+    def _forward_realtime_decoupled(self, batch, marked_video):
+        import queue
+        import threading
+
+        from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
+            pipeline_host_group,
+        )
+
+        _, refiners, leader = realtime_pipeline_layout()
+        group = get_replica_group()
+        rank, ranks = group.rank_in_group, group.ranks
+        extra = batch.extra
+        flush = bool(batch.condition_inputs.get(VIDU_REALTIME_FLUSH_CONDITION))
+        device = get_local_torch_device()
+        height, width = batch.height, batch.width
+        chunk = batch.block_idx
+        lr = (48, height // 32, width // 32)
+        if chunk == 0:
+            self._pipeline_session = getattr(self, "_pipeline_session", -1) + 1
+        session = self._pipeline_session % 64
+        empty = OutputBatch(output=None, fps=24, metrics=batch.metrics)
+        batch.num_frames = 0
+
+        if rank in refiners:
+            extra.pop("windows", None)
+            if chunk == 0:
+                if getattr(self, "_worker_queue", None) is None:
+                    self._worker_queue = queue.Queue()
+                    self._marked_video = marked_video
+                    threading.Thread(
+                        target=self._decoupled_worker, daemon=True, name="vidu-refiner"
+                    ).start()
+                self._worker_queue.put(
+                    dict(
+                        session=session,
+                        reference=extra.pop("reference_latents")[0],
+                        seed=batch.seed[0] if isinstance(batch.seed, list) else batch.seed,
+                        batch=batch,
+                        quality=batch.quality,
+                        fast=quality_allows(batch.quality, "lossless"),
+                        height=height,
+                        width=width,
+                    )
+                )
+            return empty
+        if rank != 0:
+            extra.pop("windows", None)
+            return empty
+
+        if chunk == 0:
+            previous = getattr(self, "_decoupled", None)
+            if previous is not None and not previous["ended"]:
+                self._decoupled_send_end(previous)
+            self._decoupled = dict(
+                session=session,
+                windows=0,
+                previous=None,
+                frames={},
+                outgoing=[] if previous is None else previous["outgoing"],
+                ended=False,
+            )
+        state = self._decoupled
+        state["outgoing"] = [
+            item for item in state["outgoing"] if not item[0].is_completed()
+        ]
+        host = pipeline_host_group()
+        tag = self._decoupled_tag
+        if not flush:
+            (window,) = extra.pop("windows")
+            window = window.float()
+            if os.environ.get("VIDU_HASH_WINDOWS"):
+                import hashlib
+
+                print("VIDU_WINDOW", chunk, hashlib.md5(window.cpu().numpy().tobytes()).hexdigest()[:12], flush=True)
+            audio_ref = extra["audio_ref"].to(device, torch.float32)
+            context = torch.zeros((1, 48, 1, *lr[1:]), device=device)
+            tail = torch.zeros((1, 64, 2), device=device)
+            if state["previous"] is not None:
+                context = state["previous"][0][:, :, -1:]
+                tail = state["previous"][1][..., -2:]
+            state["previous"] = (window, audio_ref)
+            j = state["windows"]
+            state["windows"] += 1
+            header = torch.tensor([1, j, window.size(2), 0], dtype=torch.int64)
+            for k, value in enumerate((header, window, audio_ref, context, tail)):
+                cpu = value.detach().contiguous().cpu()
+                work = dist.isend(cpu, ranks[leader], group=host, tag=tag(session, j, k))
+                state["outgoing"].append((work, cpu))
+            frames = torch.empty((1, 3, 13 if j == 0 else 12, height, width), dtype=torch.float32)
+            work = dist.irecv(frames, ranks[leader], group=host, tag=tag(session, j, 8))
+            state["frames"][j] = (work, frames)
+        else:
+            extra.pop("windows", None)
+            if not state["ended"]:
+                self._decoupled_send_end(state)
+        output = torch.empty((1, 3, 0, height, width), dtype=torch.float32)
+        j = chunk - realtime_pipeline_lag()
+        if j in state["frames"]:
+            work, frames = state["frames"].pop(j)
+            work.wait()
+            output = frames
+        batch.num_frames = output.size(2)
+        return OutputBatch(output=output, fps=24, metrics=batch.metrics)
+
+    def _decoupled_worker(self):
+        from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
+            _pipeline_groups,
+            pipeline_host_group,
+        )
+
+        _, refiners, leader = realtime_pipeline_layout()
+        group = get_replica_group()
+        rank, ranks = group.rank_in_group, group.ranks
+        device = get_local_torch_device()
+        torch.cuda.set_device(device)
+        stream = torch.cuda.Stream(device)
+        refiner_group = _pipeline_groups()[3]
+        host = pipeline_host_group()
+        tag = self._decoupled_tag
+        is_leader = rank == leader
+        import queue
+        import threading
+
+        outbox = queue.Queue(maxsize=4)
+
+        def sender():
+            torch.cuda.set_device(device)
+            while True:
+                ready, frames, frames_tag = outbox.get()
+                ready.synchronize()
+                dist.send(frames.cpu(), ranks[0], group=host, tag=frames_tag)
+
+        if is_leader:
+            threading.Thread(target=sender, daemon=True, name="vidu-frames").start()
+        while True:
+            params = self._worker_queue.get()
+            session = params["session"]
+            lr = (48, params["height"] // 32, params["width"] // 32)
+            try:
+                with torch.cuda.stream(stream), torch.inference_mode():
+                    self.model.reset()
+                    if is_leader:
+                        self.vae.reset_decode_state()
+                    reference = params["reference"].to(device)
+                    j = 0
+                    while True:
+                        header = torch.zeros(4, dtype=torch.int64)
+                        if is_leader:
+                            dist.recv(header, ranks[0], group=host, tag=tag(session, j, 0))
+                        header_gpu = header.to(device)
+                        dist.broadcast(header_gpu, ranks[leader], group=refiner_group)
+                        kind, index, lr_frames, _ = header_gpu.cpu().tolist()
+                        if kind == 0:
+                            break
+                        shapes = (
+                            (1, 48, lr_frames, *lr[1:]),
+                            (1, 64, 25),
+                            (1, 48, 1, *lr[1:]),
+                            (1, 64, 2),
+                        )
+                        values = []
+                        for k, shape in enumerate(shapes, 1):
+                            if is_leader:
+                                cpu = torch.empty(shape, dtype=torch.float32)
+                                dist.recv(cpu, ranks[0], group=host, tag=tag(session, j, k))
+                                value = cpu.to(device)
+                            else:
+                                value = torch.empty(shape, dtype=torch.float32, device=device)
+                            dist.broadcast(value, ranks[leader], group=refiner_group)
+                            values.append(value)
+                        window, audio_ref, context, tail = values
+                        self.model.reset()
+                        if j > 0:
+                            self.model.previous_lr = context
+                            self.model.dac_tail = tail.to(self.model.dtype)
+                            self.model.next_start = 1 + 3 * j
+                        req = ViduS3AvatarRefinerRequest(
+                            window, audio_ref, reference, self.model.next_start, params["seed"]
+                        )
+                        with set_forward_context(j, None, params["batch"], quality=params["quality"]):
+                            z = self.model.infer(req).float()
+                        if is_leader:
+                            frames = self._marked_video(
+                                self.vae.decode_chunk(z, fast=params["fast"])
+                            ).float().contiguous()
+                            ready = torch.cuda.Event()
+                            ready.record(stream)
+                            # A sender thread copies and ships the frames, so
+                            # the next window's refine starts right away.
+                            outbox.put((ready, frames, tag(session, j, 8)))
+                        j += 1
+            except Exception:  # keep the worker alive for the next session
+                logger.exception("Vidu S3 decoupled refiner worker failed")
 
     def _forward_realtime_pipelined(self, batch, marked_video):
         """One chunk of the stage pipeline (see realtime_pipeline_layout).
@@ -750,19 +1215,49 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         hr = (48, height // 16, width // 16)
         lr = (48, height // 32, width // 32)
 
+        rcp = refiner_context_parallel()
+        relay = (
+            rcp and os.environ.get("VIDU_RT_HOST_P2P") == "1" and decoder in refiners
+        )
+
         def owner(j):
             return refiners[j % len(refiners)]
 
         ops, slots = [], []
+        host = os.environ.get("VIDU_RT_HOST_P2P") == "1"
+        counters = {}
+
+        def tag(peer):
+            # Both ends of a pair post its messages in the same order per chunk.
+            k = counters.get(peer, 0)
+            counters[peer] = k + 1
+            # Sessions take turns in the tag space, so a message left over
+            # from an earlier session never matches this one.
+            return ((self._pipeline_session % 64) << 25) + chunk * 16 + k
 
         def isend(value, dst):
             value = value.contiguous()
+            if host:
+                # Through host memory on the CPU group: a transfer waiting on
+                # a busy peer never blocks a GPU stream.
+                cpu = value.detach().cpu()
+                work = dist.isend(cpu, ranks[dst], group=pipeline_host_group(), tag=tag((dst, "send")))
+                state["outgoing"].append([work, cpu])
+                return
             ops.append(dist.P2POp(dist.isend, value, ranks[dst], group=comm))
             slot = [None, value]
             slots.append(slot)
             state["outgoing"].append(slot)
 
-        def irecv(shape, src):
+        def irecv(shape, src, keep_cpu=False):
+            if host:
+                cpu = torch.empty(shape, dtype=torch.float32)
+                work = dist.irecv(cpu, ranks[src], group=pipeline_host_group(), tag=tag((src, "recv")))
+                if keep_cpu:
+                    # Output frames leave through the host anyway.
+                    return [_HostRecv(work, cpu, None), cpu]
+                value = torch.empty(shape, dtype=torch.float32, device=device)
+                return [_HostRecv(work, cpu, value), value]
             value = torch.empty(shape, dtype=torch.float32, device=device)
             ops.append(dist.P2POp(dist.irecv, value, ranks[src], group=comm))
             slot = [None, value]
@@ -770,6 +1265,7 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
             return slot
 
         if chunk == 0:
+            self._pipeline_session = getattr(self, "_pipeline_session", -1) + 1
             self._pipeline = {
                 "outgoing": [],
                 "windows": 0,
@@ -798,6 +1294,10 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         if rank == 0 and not flush:
             (window,) = extra.pop("windows")
             window = window.float()
+            if os.environ.get("VIDU_HASH_WINDOWS"):
+                import hashlib
+
+                print("VIDU_WINDOW", chunk, hashlib.md5(window.cpu().numpy().tobytes()).hexdigest()[:12], flush=True)
             audio_ref = extra["audio_ref"].to(device, torch.float32)
             previous = state["previous"]
             context = torch.zeros((1, 48, 1, *lr[1:]), device=device)
@@ -805,8 +1305,9 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
             if previous is not None:
                 context, tail = previous[0][:, :, -1:], previous[1][..., -2:]
             state["previous"] = (window, audio_ref)
-            for value in (window, audio_ref, context, tail):
-                isend(value, owner(chunk))
+            for dst in (decoder,) if relay else refiners if rcp else (owner(chunk),):
+                for value in (window, audio_ref, context, tail):
+                    isend(value, dst)
         else:
             extra.pop("windows", None)
 
@@ -828,7 +1329,27 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
         if rank in refiners and ("w", chunk - 1) in state["inbox"]:
             j = chunk - 1
             received = state["inbox"].pop(("w", j))
+            if relay:
+                from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
+                    _pipeline_groups,
+                )
+
+                refiner_group = _pipeline_groups()[3]
+                if rank == decoder:
+                    for work, _ in received:
+                        work.wait()
+                    values = [value for _, value in received]
+                else:
+                    values = [
+                        torch.empty(shape, dtype=torch.float32, device=device)
+                        for shape in received
+                    ]
+                for value in values:
+                    dist.broadcast(value, ranks[decoder], group=refiner_group)
+                received = [(None, value) for value in values]
             for work, _ in received:
+                if work is None:
+                    continue
                 work.wait()
             window, audio_ref, context, tail = (value for _, value in received)
             self.model.reset()
@@ -847,11 +1368,11 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                     z = self.model.infer(req).float()
             if rank == decoder:
                 state["latents"][j] = z
-            else:
+            elif not rcp:
                 isend(z, decoder)
 
         # Post this chunk's receives.
-        if rank in refiners and not flush and owner(chunk) == rank:
+        if rank in refiners and not flush and (rcp or owner(chunk) == rank):
             first = chunk == 0
             shapes = (
                 (1, 48, 4 if first else 3, *lr[1:]),
@@ -859,15 +1380,19 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                 (1, 48, 1, *lr[1:]),
                 (1, 64, 2),
             )
-            state["inbox"][("w", chunk)] = [irecv(shape, 0) for shape in shapes]
+            state["inbox"][("w", chunk)] = (
+                list(shapes)
+                if relay and rank != decoder
+                else [irecv(shape, 0) for shape in shapes]
+            )
         j = chunk - 1
-        if rank == decoder and 0 <= j < state["windows"] and owner(j) != decoder:
+        if rank == decoder and 0 <= j < state["windows"] and owner(j) != decoder and not rcp:
             first = j == 0
             state["inbox"][("z", j)] = irecv((1, 48, 4 if first else 3, *hr[1:]), owner(j))
         j = chunk - 2
         if rank == 0 and decoder != 0 and 0 <= j < windows_before:
             state["frames"][j] = irecv(
-                (1, 3, 13 if j == 0 else 12, height, width), decoder
+                (1, 3, 13 if j == 0 else 12, height, width), decoder, keep_cpu=True
             )
         if ops:
             works = dist.batch_isend_irecv(ops)
@@ -1000,7 +1525,11 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
     def _forward_realtime(self, batch, marked_video):
         # Refine and decode one live window; the refiner and the causal VAE
         # decoder keep their state until the session is released.
+        if remote_refiner_url():
+            return self._forward_realtime_remote(batch)
         if realtime_pipeline_enabled():
+            if os.environ.get("VIDU_RT_DECOUPLE") == "1":
+                return self._forward_realtime_decoupled(batch, marked_video)
             return self._forward_realtime_pipelined(batch, marked_video)
         if os.environ.get("VIDU_RT_FAKE_REFINE"):
             # Benchmark only: measure the backbone side with refiners elsewhere.

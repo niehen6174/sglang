@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+import os
+
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -653,6 +655,10 @@ def audio_condition(
     speech_cond = speech(speech_wave).transpose(1, 2)[..., -tokens:]
     if audio_ref.shape[-1] != tokens or speech_cond.shape[-1] != tokens:
         raise RuntimeError(f"Avatar audio encoders must both produce {tokens} tokens")
+    if os.environ.get("VIDU_AUDIO_GPU") == "1":
+        # Stay on the device: no host sync between chunks, so the next
+        # stages kernels queue behind the previous chunks tail.
+        return audio_ref.float().contiguous(), speech_cond.float().contiguous()
     return audio_ref.float().cpu().contiguous(), speech_cond.float().cpu().contiguous()
 
 

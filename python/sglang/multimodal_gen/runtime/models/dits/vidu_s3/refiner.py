@@ -674,7 +674,7 @@ class ViduS3DenseRefiner(nn.Module, LayerwiseOffloadableModuleMixin):
             shape = (1, channels, 1, 2 * height, 2 * width)
             if reference is None or reference.shape != shape:
                 raise ValueError(
-                    f"{self.task} refiner requires an HR reference_latent shaped {shape}"
+                    f"{self.task} refiner requires an HR reference_latent shaped {shape}, got {None if reference is None else tuple(reference.shape)} for LR {tuple(request.video_latent.shape)}"
                 )
         elif reference is not None:
             raise ValueError("The first Editing chunk must have reference_latent=None")
