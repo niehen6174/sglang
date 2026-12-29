@@ -214,21 +214,15 @@ export const config = (() => {
         autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
         validateTopology: (s, t) => {
           const n = Number(s.gpus_per_node);
-          const tp = Number(t.tp_size);
-          const sp = Number(t.ulysses_degree);
           const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
           if (
             Number(s.nodes) !== 1 ||
             !allowed.includes(n) ||
+            Number(t.tp_size) !== 1 ||
             Number(t.ring_degree) !== 1 ||
-            ![1, 2, 4, 8].includes(tp) ||
-            tp * sp !== n ||
-            !Number.isInteger(sp)
+            Number(t.ulysses_degree) !== n
           ) {
-            return ["Use one host with 4 or 8 GPUs, Ring 1 and TP × Ulysses equal to the GPU count."];
-          }
-          if (tp > 1 && (AMD.has(s.hw) || s.profile !== "dense" || s.cache !== "off" || s.quality === "exact")) {
-            return ["For TP above 1, use NVIDIA GPUs, BF16 dense, Cache-DiT off and a non-exact quality setting."];
+            return ["Use one host with 4 or 8 accelerators, TP 1, Ring 1 and one Ulysses/EP rank per device."];
           }
           return [];
         },
@@ -270,8 +264,7 @@ export const config = (() => {
         const flags = [
           '--model-path "$MODEL_PATH"',
           "--num-gpus " + n,
-          ...(Number(t.tp_size) > 1 ? ["--tp-size " + t.tp_size] : []),
-          "--ulysses-degree " + t.ulysses_degree,
+          "--ulysses-degree " + n,
           "--attention-backend " + (amd ? "aiter" : sol ? "sol_attn" : "fa"),
           "--use-fsdp-inference false",
           "--warmup-mode off",
@@ -344,7 +337,7 @@ export const config = (() => {
           builder: {
             topology: t,
             topologySummary:
-              "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " +
+              "Ulysses/EP " +
               n +
               " · " +
               (offload ? "Layerwise offload (" + layers + "/40" + " strided)" : "Resident DiT (40/40)"),
