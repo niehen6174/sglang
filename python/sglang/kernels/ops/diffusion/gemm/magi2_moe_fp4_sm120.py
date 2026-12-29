@@ -158,10 +158,26 @@ class Magi2Sm120Experts(torch.nn.Module):
         if prev < n:
             spans.append((slice(prev, n), False))
 
+        # FlashInfer 0.7.1 reads both FC1 scales' version counters, which
+        # inference tensors lack. Keep distinct live slices for all heads so
+        # its pointer-keyed scale cache cannot reuse the previous head's alpha.
+        q1_host, s1_host, a1_host, q2_host, s2_host, a2_host = self.host
+        with torch.inference_mode(False), torch.no_grad():
+            alpha1 = a1_host.to(x.device, non_blocking=True)
+            alpha2 = a2_host.to(x.device, non_blocking=True)
+            input_scale = torch.ones_like(alpha1)
+
         out = torch.empty_like(x)
         for h in range(heads):
             rows = slice(h * 256, (h + 1) * 256)
-            bank = tuple(t[rows].to(x.device, non_blocking=True) for t in self.host)
+            bank = (
+                q1_host[rows].to(x.device, non_blocking=True),
+                s1_host[rows].to(x.device, non_blocking=True),
+                alpha1[rows],
+                q2_host[rows].to(x.device, non_blocking=True),
+                s2_host[rows].to(x.device, non_blocking=True),
+                alpha2[rows],
+            )
             a4 = a16 = None
             for sl, bf16 in spans:
                 tokens = x[sl, h].contiguous()
@@ -194,7 +210,7 @@ class Magi2Sm120Experts(torch.nn.Module):
                             w2_weight=q2,
                             w2_weight_sf=s2,
                             w2_alpha=a2 / 48,
-                            input_global_scale=torch.ones_like(a1),
+                            input_global_scale=input_scale[rows],
                             fc2_input_scale=torch.full_like(a2, 1 / 48),
                         )
                     y = _wrapper(torch.cuda.current_stream(x.device), n).run(
