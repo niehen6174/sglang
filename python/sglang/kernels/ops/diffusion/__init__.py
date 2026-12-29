@@ -702,7 +702,9 @@ for _symbol in (
 _register(
     "magi2_moe_bf16_ranked",
     KernelBackend.TRITON,
-    spec.CUDA_SM9X_SM10X | spec.HIP_ONLY,
+    spec.CUDA_SM9X_SM10X
+    | spec.HIP_ONLY
+    | frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
 _register(
     "magi2_moe_sm103_fp8_ranked",

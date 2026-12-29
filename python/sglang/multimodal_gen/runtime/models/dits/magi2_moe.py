@@ -1216,7 +1216,19 @@ class Magi2MultiHeadExperts(nn.Module):
             quantize_magi2_experts_nvfp4,
         )
 
+        if packed is not None and packed[0].device.type == "cpu":
+            from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_sm120 import (
+                Magi2Sm120Experts,
+            )
+
+            self._blackwell_fp4 = Magi2Sm120Experts(packed)
+            self._maybe_release_bf16_weights(release_bf16)
+            return
         if packed is None:
+            if self.num_heads == 16:
+                raise ValueError(
+                    "Load SM120 weights with the NVFP4 tier set at startup"
+                )
             self._prepare_to_quantize()
             packed = quantize_magi2_experts_nvfp4(self.w13_weight, self.w2)
         self._blackwell_fp4 = Magi2BlackwellFp4Experts(
@@ -2263,22 +2275,30 @@ class Magi2MultiHeadMoE(nn.Module):
         if fp4 is not None:
             if not request_allows("high"):
                 raise ValueError("NVFP4 experts require quality='high'")
-            routed = self.router.route_ranked(owned, with_ranks=False)
-            if routed is None:
-                ids, weights = self.router(owned)
-                routed = ids.int(), weights
-            if self.nvfp4_activation != "mixed":
-                return fp4(flat, *routed, early_step=self.nvfp4_activation == "w4a16")
-            # A resolved zero denotes an audio-only step or an all-nonvideo EP chunk.
+            if self.ep_size == 1:
+                # SM120 consumes head-local IDs directly from the Base router.
+                ids, weights, _, _ = self.router.route_base_ranked(owned)
+                tokens = owned
+            else:
+                routed = self.router.route_ranked(owned, with_ranks=False)
+                ids, weights = self.router(owned) if routed is None else routed
+                tokens = flat
+            mixed = self.nvfp4_activation == "mixed"
             if _resolved_tail_start == 0 and _resolved_tail_ranges is None:
                 _resolved_tail_ranges = ((0, owned.shape[0]),)
-            step = get_forward_context().current_timestep
+            early = self.nvfp4_activation == "w4a16"
+            if mixed:
+                step = get_forward_context().current_timestep
+                early = step is not None and 0 <= step < fp4.w4a16_early_steps
             return fp4(
-                flat,
-                *routed,
-                early_step=step is not None and 0 <= step < fp4.w4a16_early_steps,
-                nonvideo_tail_start=_resolved_tail_start or w8a16_tail_start,
-                nonvideo_tail_ranges=_resolved_tail_ranges,
+                tokens,
+                ids,
+                weights,
+                early_step=early,
+                nonvideo_tail_start=(_resolved_tail_start or w8a16_tail_start)
+                if mixed
+                else 0,
+                nonvideo_tail_ranges=_resolved_tail_ranges if mixed else None,
             )
         if self.experts.fp32_combine:
             if self.use_grouped_base(owned):

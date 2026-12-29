@@ -2305,8 +2305,11 @@ def load_magi2_base_dit(
             )
         return _load_base_mx(model, path, shard, offline, device)
     weights = _read_weight_map(path)
-    if any(key.endswith(".comfy_quant") for key in weights):
-        if resolved_tier is None or resolved_tier.expert_fmt != "nvfp4":
+    nvfp4 = resolved_tier is not None and resolved_tier.expert_fmt == "nvfp4"
+    if (nvfp4 and shard.ep_size == 1) or any(
+        key.endswith(".comfy_quant") for key in weights
+    ):
+        if not nvfp4:
             raise ValueError(
                 "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
                 "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
@@ -2316,13 +2319,25 @@ def load_magi2_base_dit(
         )
 
         logger.info(
-            "[magi2] loading packed NVFP4 experts (tier=%s, EP %d/%d)",
+            "[magi2] loading NVFP4 experts (tier=%s, EP %d/%d)",
             resolved_tier.name,
             shard.ep_rank,
             shard.ep_size,
         )
         reader = Magi2Nvfp4Checkpoint(weights, shard, device)
-        return reader.load(model, resolved_tier, _base_checkpoint_key)
+        group = ep_group if shard.ep_size > 1 else None
+        vote = (
+            torch.empty(1, dtype=torch.int64, device=device)
+            if group is not None
+            else None
+        )
+        error = None
+        try:
+            reader.load(model, resolved_tier, _base_checkpoint_key)
+        except BaseException as exc:
+            error = exc
+        agree_on_read_success(error, "MAGI-2 NVFP4", device, group, status_buf=vote)
+        return model
     plan = _base_read_plan(model, weights, shard)
 
     use_fast = (
@@ -3049,7 +3064,13 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if (
             tier is not None
             and tier.quantizes_weights
-            and not (layerwise and tier.is_hopper_fp8)
+            and not (
+                layerwise
+                and (
+                    tier.is_hopper_fp8
+                    or (tier.expert_fmt == "nvfp4" and sp.ulysses_world_size == 1)
+                )
+            )
         ):
             server_args.require_component_resident(
                 component_name,

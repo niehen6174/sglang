@@ -154,6 +154,44 @@ sglang generate \
 
 On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
 
+### NVFP4 experts on Blackwell
+
+Use four B300s or B200s with a resident DiT, or one RTX PRO 6000 Blackwell or RTX 5090 with streamed experts. Use FlashInfer with CuTe DSL and set `quality="high"`. On SM120, FlashInfer must include `B12xMoEWrapper`. Start with a short clip and Cache-DiT disabled.
+
+For this preview, install the NVFP4 branch in the NVIDIA environment from [Quick start](#1-quick-start).
+
+```bash Install the NVFP4 preview
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/niehen6174/sglang.git@refs/pull/37/head#subdirectory=python'
+```
+
+Choose one Base checkpoint per model directory. Keep the text encoder and codecs from [checkpoint preparation](#prepare-the-checkpoint).
+
+- With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
+- For [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4/tree/95c0f349df0df9356a58e0f1babaa47ace4782fa), use a fresh `MODEL_PATH` and replace the Base download command with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`. SGLang consumes prequantized experts directly. Packed dense projections decode to BF16 and retain their quantization error. Use the official checkpoint for a BF16 reference.
+
+All three tiers store routed expert weights in NVFP4. The tier selects expert activation precision.
+
+- `nvfp4_cost` keeps BF16 activations for the first two steps and all audio and text tokens. Later video tokens use FP4.
+- `nvfp4_w4a4` uses FP4 activations throughout. Check speech quality before deployment.
+- `nvfp4_w4a16` uses BF16 activations throughout. Allow extra workspace and compute for unpacking.
+
+On four GPUs, replace `fp8_experts_fast` in the [B300 launch example](#launch-examples) with the desired tier. On a single GPU, keep roughly 243 GiB of expert weights in host memory or the file cache. Leave additional RAM for dense layers, Qwen, codecs and staging. Use local NVMe for the checkpoint. Expect transfers to dominate when weights do not fit in RAM.
+
+```bash One RTX 5090 or RTX PRO 6000 Blackwell, 2-second smoke test
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+
+On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload flags to keep the dense layers on GPU. The experts still stream one head at a time. A 32 GiB RTX 5090 needs layerwise offload.
+
 ### Three starting configurations
 
 Select the server profile in the picker and restart the server when you change it. Set **Quality gate** to **Auto** and select **Cache-DiT** separately. The picker starts with caching off.
@@ -262,17 +300,6 @@ sglang serve --model-path "$MODEL_PATH" \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
   --host 127.0.0.1 --port 30000
 ```
-
-**Optional NVFP4 experts on four B300s or B200s.** Use the resident DiT command above with FlashInfer CuTe DSL and `quality="high"`. Replace `fp8_experts_fast` with one of these values at startup. All three share the same packed expert weights.
-
-- `nvfp4_cost` uses BF16 for the first two steps and for audio and text throughout. Later video steps use FP4.
-- `nvfp4_w4a4` uses FP4 throughout, including audio and text. Check speech quality before deployment.
-- `nvfp4_w4a16` uses BF16 throughout. Budget additional workspace for this mode.
-
-Choose one Base checkpoint per model directory. Keep the text encoder and codecs from [checkpoint preparation](#prepare-the-checkpoint).
-
-- With `sand-ai/MAGI-2`, the loader quantizes routed experts from BF16 one block at a time.
-- For [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4/tree/95c0f349df0df9356a58e0f1babaa47ace4782fa), use a fresh `MODEL_PATH` and replace the Base download command with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`. The loader detects the Comfy NVFP4 metadata, repacks each rank's experts without requantization, and decodes packed dense projections to BF16. Those projections retain the checkpoint's quantization error. Use the official weights for BF16 reference runs.
 
 ```bash 4x B300 — Exact BF16 offline smoke check (2s 720p)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

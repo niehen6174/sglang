@@ -193,8 +193,21 @@ class Magi2BaseTierSpec:
                 )
             return
         if self.expert_fmt == "nvfp4":
-            if device.type != "cuda" or torch.version.hip or ep_size != 4 or top_k != 8:
-                raise ValueError("NVFP4 experts require CUDA EP4 and top-8 routing")
+            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
+            if torch.version.hip or top_k != 8:
+                raise ValueError("NVFP4 experts require NVIDIA CUDA and top-8 routing")
+            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
+                raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
+            sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
+            if sm120:
+                if ep_size != 1:
+                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
+
+                return
+            if device.type != "cuda" or ep_size != 4:
+                raise ValueError("Resident NVFP4 experts require CUDA EP4")
             from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_blackwell import (
                 magi2_blackwell_fp4_supported,
             )
@@ -203,8 +216,6 @@ class Magi2BaseTierSpec:
                 raise ValueError(
                     "NVFP4 experts require SM100/103 and FlashInfer CuTe DSL"
                 )
-            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
-                raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             return
         if self.expert_fmt != "grouped_fp8":
             return
@@ -2887,8 +2898,18 @@ class _Dense(nn.Module):
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
         self.gate_up_proj = _linear(c, 2 * f, modalities)
         self.down_proj = _linear(f, c, modalities)
+        self.chunk_rows = 0
 
     def forward(self, x, ids):
+        if not self.chunk_rows or len(x) <= self.chunk_rows:
+            return self._forward_dense(x, ids)
+        out = torch.empty_like(x)
+        for start in range(0, len(x), self.chunk_rows):
+            sl = slice(start, start + self.chunk_rows)
+            out[sl] = self._forward_dense(x[sl], ids[sl] if ids.numel() > 1 else ids)
+        return out
+
+    def _forward_dense(self, x, ids):
         x = _pre_norm(self.pre_norm, x, ids)
         return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
 
@@ -3519,6 +3540,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             "bf16" if keep_attn_bf16 else resolve_magi2_attn_format(tier.attn_fmt)
         )
         block.attention.attn_bf16_steps = int(tier.attn_bf16_steps)
+        if isinstance(block.mlp, _Dense):
+            # Bound the 98,304-wide activation on single-GPU Blackwell.
+            block.mlp.chunk_rows = (
+                16384 if tier.expert_fmt == "nvfp4" and self.size == 1 else 0
+            )
         n_lin = 0
         if tier.linear_fp8 and not keep_bf16:
             n_lin = _quantize_block_linears(
@@ -3662,10 +3688,6 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             flags.append(step_i >= 3)
         thresholds: set[int] = set()
         for b in self.blocks:
-            if isinstance(b.mlp, _MoE):
-                fp4 = b.mlp.moe_mlp.experts._blackwell_fp4
-                if fp4 is not None and b.mlp.moe_mlp.nvfp4_activation == "mixed":
-                    thresholds.add(fp4.w4a16_early_steps)
             n_bf16 = b.attention.attn_bf16_steps
             if n_bf16 > 0 and (
                 b.attention._resolved_attn_format() not in ("bf16", "bf16_v3")

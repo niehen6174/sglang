@@ -444,8 +444,8 @@ class Magi2BlackwellFp4Experts(nn.Module):
             new_buf = buf
             if probe.device != buf.device:
                 moved = True
-                if probe.device.type == "meta":
-                    new_buf = torch.empty_like(buf, device="meta")
+                if probe.device.type == "meta" or buf.is_meta:
+                    new_buf = torch.empty_like(buf, device=probe.device)
                 else:
                     new_buf = buf.to(device=probe.device)
             if probe.is_shared() and not new_buf.is_shared():

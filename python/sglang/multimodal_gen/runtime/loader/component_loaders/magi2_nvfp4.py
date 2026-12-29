@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load the Comfy NVFP4 layout used by mesmertech/MAGI-2-NVFP4."""
+"""Read packed MAGI-2 experts or stream native BF16 heads into the same host layout."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def _decode_dense(
 ):
     k = dest.shape[1]
     pos = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-    lut = torch.tensor(pos + [-x for x in pos], device=dest.device, dtype=torch.float32)
+    lut = torch.tensor(pos + [-x for x in pos], device=q.device, dtype=torch.float32)
     # Bound intermediate indices even for the 98,304-row gate/up projection.
     for start in range(0, len(dest), 1024):
         sl = slice(start, start + 1024)
@@ -63,24 +63,34 @@ class Magi2Nvfp4Checkpoint:
         self.rows = slice(*shard.row_range) if shard.row_range else slice(None)
         self.total = shard.num_heads * shard.num_experts
         self.device = device
+        self.stream_heads = shard.ep_size == 1
+        self.compute = (
+            device
+            if device.type == "cuda"
+            else torch.device("cuda", torch.cuda.current_device())
+        )
 
-    def _read(self, key, *, shape, dtype, sharded=False):
-        if key not in self.files:
-            raise ValueError(f"Missing MAGI-2 NVFP4 tensor {key}")
+    def _file(self, key):
         path = self.files.pop(key)
         if path not in self.handles:
             self.handles[path] = self.stack.enter_context(
                 safe_open(path, framework="pt", device="cpu")
             )
-        src = self.handles[path].get_slice(key)
+        return self.handles[path]
+
+    def _read(self, key, *, shape, dtype, sharded=False):
+        if key not in self.files:
+            raise ValueError(f"Missing MAGI-2 NVFP4 tensor {key}")
+        handle = self._file(key)
+        src = handle.get_slice(key)
         scalar = not shape and src.get_shape() in ([], [1])
         if (not scalar and src.get_shape() != list(shape)) or src.get_dtype() != dtype:
             raise ValueError(
                 f"{key}: expected {shape} {dtype}, got {src.get_shape()} {src.get_dtype()}"
             )
         if scalar:
-            return self.handles[path].get_tensor(key).reshape(()).to(self.device)
-        return src[self.rows if sharded else slice(None)].to(self.device)
+            return handle.get_tensor(key).reshape(())
+        return src[self.rows if sharded else slice(None)]
 
     def _projection(self, name, m, k, *, expert):
         if m % 128 or k % 64:
@@ -88,15 +98,14 @@ class Magi2Nvfp4Checkpoint:
         key = name + ".comfy_quant"
         if key not in self.files:
             raise ValueError(f"Missing MAGI-2 NVFP4 metadata {key}")
-        with safe_open(self.files.pop(key), framework="pt", device="cpu") as f:
-            metadata = f.get_tensor(key)
-            if (
-                metadata.dtype != torch.uint8
-                or metadata.ndim != 1
-                or metadata.numel() > 4096
-            ):
-                raise ValueError(f"Invalid MAGI-2 NVFP4 metadata {key}")
-            cfg = json.loads(bytes(metadata.tolist()))
+        metadata = self._file(key).get_tensor(key)
+        if (
+            metadata.dtype != torch.uint8
+            or metadata.ndim != 1
+            or metadata.numel() > 4096
+        ):
+            raise ValueError(f"Invalid MAGI-2 NVFP4 metadata {key}")
+        cfg = json.loads(bytes(metadata.tolist()))
         count = self.total if expert else 1
         if cfg.get("format") != "nvfp4" or cfg.get("num_experts", count) != count:
             raise ValueError(f"Invalid NVFP4 format or expert count for {name}")
@@ -115,14 +124,27 @@ class Magi2Nvfp4Checkpoint:
         )
         if not (torch.isfinite(alpha) & (alpha > 0)).all():
             raise ValueError(f"{name}: invalid NVFP4 global scale")
-        return q, sf, alpha
+        if self.stream_heads and expert:
+            return q, sf, alpha
+        return tuple(t.to(self.compute, non_blocking=True) for t in (q, sf, alpha))
 
     def _experts(self, prefix, experts):
         i, d = experts.intermediate_size, experts.head_dim
         packed = []
         for suffix, m, k in (("W_gate_up", 2 * i, d), ("W_down", d, i)):
-            q, sf, alpha = self._projection(prefix + suffix, m, k, expert=True)
-            packed.extend((*_repack(q, sf, gate_up=suffix == "W_gate_up"), alpha))
+            name = prefix + suffix
+            if self.stream_heads and name in self.files:
+                from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_sm120 import (
+                    Magi2Sm120Experts,
+                )
+
+                weight = self._read(name, shape=(self.total, m, k), dtype="BF16")
+                packed.extend(Magi2Sm120Experts.pack_host(weight, self.compute))
+                continue
+            q, sf, alpha = self._projection(name, m, k, expert=True)
+            if not self.stream_heads:
+                q, sf = _repack(q, sf, gate_up=suffix == "W_gate_up")
+            packed.extend((q, sf, alpha))
         return tuple(packed)
 
     @torch.no_grad()
