@@ -97,9 +97,9 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL
 
 Select weights at server startup and set `quality` on each request.
 
-- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. Use it to check a port against the original implementation with identical inputs.
+- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. It accumulates unfused MoE contributions in expert ID order. Changing the reduction order can change outputs even with the same seed.
 - **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
-- **`high`** allows approximate execution. Use it with FP8, NVFP4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
+- **`high`** allows approximate execution. Use it with FP8, NVFP4, GPTQ INT4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
 
 <Warning>
 Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video updates and can change the output even on a BF16 server. For speech, listen for missing words, late starts and lip sync. For references, check identity and motion as well as sharpness.
@@ -171,11 +171,7 @@ On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16
 
 Use four B300s or B200s with a resident DiT, or one RTX PRO 6000 Blackwell or RTX 5090 with streamed experts. Use FlashInfer with CuTe DSL and set `quality="high"`. On SM120, FlashInfer must include `B12xMoEWrapper`. Start with a short clip and Cache-DiT disabled.
 
-For this preview, install the NVFP4 branch in the NVIDIA environment from [Quick start](#1-quick-start).
-
-```bash Install the NVFP4 preview
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/niehen6174/sglang.git@refs/pull/37/head#subdirectory=python'
-```
+See [5-second NVFP4 results](#nvfp4-on-blackwell) for memory, latency and quality on B300 and RTX GPUs. Keep TP at 1.
 
 Choose one Base checkpoint per model directory. Keep the text encoder and codecs from [checkpoint preparation](#prepare-the-checkpoint).
 
@@ -204,6 +200,12 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 
 On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload flags to keep the dense layers on GPU. The experts still stream one head at a time. A 32 GiB RTX 5090 needs layerwise offload.
+
+### GPTQ INT4 experts
+
+With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
+
+Keep TP at 1 and use one Ulysses rank per GPU. The loader accepts 1, 4 or 8 Hopper GPUs or one RTX Blackwell GPU (SM120). On one GPU, experts stream from host memory. Each head unpacks to BF16 for grouped GEMMs. Start with Cache-DiT off. A single H200 completed a 13-frame, one-step check at 896 × 512 with audio. Full-generation performance and quality still need validation.
 
 ### Three starting configurations
 
@@ -501,6 +503,27 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 </Accordion>
 
 <a id="sol-mi355x-results" />
+
+### NVFP4 on Blackwell
+
+For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts-on-blackwell) used **124.97 GiB per B300** at peak (NVML). Adding S5 reduced latency from **75.85 s to 55.02 s**. S5 computes 11 video steps and all 16 audio steps. Other rows compute all 16 steps.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Tier</th><th>Time</th><th>Allocated / NVML (GiB per GPU)</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>BF16</td><td>89.81 s</td><td>209.21 / 216.53</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × B300</td><td>W4A4</td><td>74.42 s</td><td>109.64 / 114.00</td><td>17.37 dB</td><td>0.4298</td><td>0.9193</td></tr>
+    <tr><td>4 × B300</td><td>Mixed</td><td>75.85 s</td><td>120.13 / 124.97</td><td>18.64 dB</td><td>0.3214</td><td>0.9768</td></tr>
+    <tr><td>4 × B300</td><td>W4A16</td><td>81.76 s</td><td>120.13 / 124.49</td><td>18.78 dB</td><td>0.3172</td><td>0.9841</td></tr>
+    <tr><td>4 × B300</td><td>Mixed + S5</td><td>55.02 s</td><td>127.27 / 133.59</td><td>18.71 dB</td><td>0.3203</td><td>0.9764</td></tr>
+    <tr><td>1 × RTX PRO 6000</td><td>W4A4</td><td>1809.67 s</td><td>53.08 / 60.68</td><td>16.60 dB</td><td>0.4843</td><td>0.3031</td></tr>
+    <tr><td>1 × RTX 5090</td><td>W4A4</td><td>3322.43 s</td><td>22.35 / 28.80</td><td>14.35 dB</td><td>0.5791</td><td>0.9304</td></tr>
+  </tbody>
+</table>
+
+- **4 × B300** used the official BF16 checkpoint. NVFP4 quantized experts at load time and kept all 40 layers resident. The BF16 reference used an earlier build with 30 resident layers. Mixed uses `nvfp4_cost`. On a separate three-image request, Mixed + S5 took **64.13 s** versus **103.89 s** for BF16, with 136.38 GiB peak NVML per GPU, 17.49 dB PSNR, 0.3562 LPIPS and 0.9862 PCM cosine.
+- **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Peak process RSS including file mappings reached 300 and 337 GiB respectively. Check speech and timing before choosing W4A4.
+- **Measurement** used 126 frames at 1280 × 720, 25 fps, FlashAttention and seed 17 for the text prompt. Timings include decoding and exclude loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Each comparison uses the corresponding B300 BF16 output, all raw frames for PSNR and AlexNet LPIPS, and stereo PCM without time alignment. Different checkpoints and layer placement limit direct hardware comparisons.
 
 ### Sol on 8× MI355X
 
