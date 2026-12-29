@@ -192,6 +192,24 @@ class Magi2BaseTierSpec:
                     "moe_bf16_nonvideo_bypass; use expert_fmt='fp8' instead"
                 )
             return
+        if self.expert_fmt == "gptq_int4":
+            from sglang.kernels.ops.diffusion.common.platform import (
+                cuda_device_capability,
+            )
+
+            cap = cuda_device_capability(None if device.type == "cpu" else device)
+            if top_k != 8 or not (
+                (cap == (9, 0) and ep_size in (1, 4, 8))
+                or (cap == (12, 0) and ep_size == 1)
+            ):
+                raise ValueError(
+                    "GPTQ INT4 requires Hopper EP1/4/8 or single-GPU SM120 with top-8 routing"
+                )
+            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
+                raise ValueError(
+                    "GPTQ INT4 and lazy FP8 experts are mutually exclusive"
+                )
+            return
         if self.expert_fmt == "nvfp4":
             from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
 
@@ -261,6 +279,7 @@ def _base_tiers() -> dict[str, Magi2BaseTierSpec]:
         tier("fp8_experts", expert_fmt="grouped_fp8"),
         tier("fp8_experts_sm90", expert_fmt="grouped_fp8"),
         tier("fp8_experts_fast", expert_fmt="grouped_fp8", bf16x3_router=True),
+        tier("gptq_int4", expert_fmt="gptq_int4"),
         tier("nvfp4_cost", **nvfp4),
         tier("nvfp4_w4a4", nvfp4_activation="w4a4", **nvfp4),
         tier("nvfp4_w4a16", nvfp4_activation="w4a16", **nvfp4),
@@ -3476,7 +3495,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         tier: Magi2BaseTierSpec | str,
         *,
         release_bf16: bool = True,
-        nvfp4_weights: tuple[torch.Tensor, ...] | None = None,
+        packed_experts: tuple[torch.Tensor, ...] | None = None,
     ) -> int:
         """Apply a ``Magi2BaseTierSpec`` (or tier name) to a single materialized block in place."""
         if isinstance(tier, str):
@@ -3543,7 +3562,9 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         if isinstance(block.mlp, _Dense):
             # Bound the 98,304-wide activation on single-GPU Blackwell.
             block.mlp.chunk_rows = (
-                16384 if tier.expert_fmt == "nvfp4" and self.size == 1 else 0
+                16384
+                if tier.expert_fmt in ("nvfp4", "gptq_int4") and self.size == 1
+                else 0
             )
         n_lin = 0
         if tier.linear_fp8 and not keep_bf16:
@@ -3587,9 +3608,19 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                         grouped=fmt == "grouped_fp8",
                         use_hip_asm=fmt == "hip_fp8" or (fmt == "fp8" and not w8a16),
                     )
+                elif fmt == "gptq_int4":
+                    from sglang.kernels.ops.diffusion.quantization.magi2_gptq import (
+                        Magi2GptqExperts,
+                    )
+
+                    if packed_experts is None:
+                        raise ValueError(
+                            "GPTQ INT4 requires prequantized expert weights at load time"
+                        )
+                    experts._gptq_int4 = Magi2GptqExperts(packed_experts)
                 elif fmt == "nvfp4":
                     experts.quantize_experts_nvfp4(
-                        release_bf16=release, packed=nvfp4_weights
+                        release_bf16=release, packed=packed_experts
                     )
                 elif fmt == "hip_a8w4":
                     experts.quantize_experts_mxfp4(release_bf16=release)

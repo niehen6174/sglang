@@ -611,6 +611,7 @@ class Magi2MultiHeadExperts(nn.Module):
         # Both ranked backends consume the same rowwise FP8 matrices.
         self.grouped_fp8 = False
         self._blackwell_fp4 = None
+        self._gptq_int4 = None
         self._fp8_cache = None
         if envs.SGLANG_MAGI2_SM103_FP8_MOE and self._supports_grouped_fp8():
             self._fp8_cache = DerivedWeight()
@@ -684,6 +685,7 @@ class Magi2MultiHeadExperts(nn.Module):
             and (
                 self._w13_q is not None
                 or self._blackwell_fp4 is not None
+                or self._gptq_int4 is not None
                 or self._fp8_hip_weights is not None
                 or self._mxfp4_hip_weights is not None
             )
@@ -1034,7 +1036,11 @@ class Magi2MultiHeadExperts(nn.Module):
                 ranks[head] if head_major else None,
                 counts[head] if head_major else None,
                 topk_weights[head] if head_major else topk_weights[head::heads],
-                *self.head_weights(head, workspace=workspace),
+                *(
+                    self._gptq_int4(head, tokens.device)
+                    if self._gptq_int4 is not None
+                    else self.head_weights(head, workspace=workspace)
+                ),
                 SWIGLU7_ALPHA,
                 SWIGLU7_LIMIT,
                 round_gu_bf16=True,
@@ -1174,6 +1180,7 @@ class Magi2MultiHeadExperts(nn.Module):
         """Drop quantized expert weight caches while leaving BF16 weights intact."""
         self.grouped_fp8 = False
         self._blackwell_fp4 = None
+        self._gptq_int4 = None
         self._fp8_cache = None
         self._w13_q = self._w13_s = self._w2_q = self._w2_s = None
         self._fp8_hip_weights = None
@@ -1467,6 +1474,10 @@ class Magi2MultiHeadMoE(nn.Module):
 
     def use_grouped_base(self, x: torch.Tensor) -> bool:
         """Keep exact requests on the reference per-expert path."""
+        if self.experts._gptq_int4 is not None:
+            if not request_allows("high"):
+                raise ValueError("GPTQ INT4 experts require quality='high'")
+            return True
         if self.experts.grouped_fp8:
             if not request_allows("high"):
                 raise ValueError(

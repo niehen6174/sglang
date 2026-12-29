@@ -83,7 +83,7 @@ def _save_shards(path, weights):
 
 def test_nvfp4_gate_up_scale_alignment():
     """An expert's 64-row gate/up permutation must move its tiled scales too."""
-    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_nvfp4 import (
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
         _decode_dense,
         _repack,
     )

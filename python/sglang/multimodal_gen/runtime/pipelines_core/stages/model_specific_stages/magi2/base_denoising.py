@@ -718,9 +718,15 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 ) and sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True):
                     return False
 
-            if is_cuda_sm(12, device) and any(
+            if any(
                 isinstance(b.mlp, _MoE)
-                and b.mlp.moe_mlp.experts._blackwell_fp4 is not None
+                and (
+                    b.mlp.moe_mlp.experts._gptq_int4 is not None
+                    or (
+                        is_cuda_sm(12, device)
+                        and b.mlp.moe_mlp.experts._blackwell_fp4 is not None
+                    )
+                )
                 for b in getattr(transformer, "blocks", ())
             ):
                 return False

@@ -2306,25 +2306,29 @@ def load_magi2_base_dit(
         return _load_base_mx(model, path, shard, offline, device)
     weights = _read_weight_map(path)
     nvfp4 = resolved_tier is not None and resolved_tier.expert_fmt == "nvfp4"
-    if (nvfp4 and shard.ep_size == 1) or any(
-        key.endswith(".comfy_quant") for key in weights
-    ):
-        if not nvfp4:
+    gptq = resolved_tier is not None and resolved_tier.expert_fmt == "gptq_int4"
+    if gptq != any(key.endswith(".moe_mlp.experts.w13_q") for key in weights):
+        raise ValueError(
+            "MAGI-2 GPTQ checkpoints require SGLANG_MAGI2_BASE_TIER=gptq_int4 and vice versa"
+        )
+    comfy = any(key.endswith(".comfy_quant") for key in weights)
+    if gptq or (nvfp4 and shard.ep_size == 1) or comfy:
+        if comfy and not nvfp4:
             raise ValueError(
                 "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
                 "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
             )
-        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_nvfp4 import (
-            Magi2Nvfp4Checkpoint,
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+            Magi2PackedCheckpoint,
         )
 
         logger.info(
-            "[magi2] loading NVFP4 experts (tier=%s, EP %d/%d)",
+            "[magi2] loading packed experts (tier=%s, EP %d/%d)",
             resolved_tier.name,
             shard.ep_rank,
             shard.ep_size,
         )
-        reader = Magi2Nvfp4Checkpoint(weights, shard, device)
+        reader = Magi2PackedCheckpoint(weights, shard, device)
         group = ep_group if shard.ep_size > 1 else None
         vote = (
             torch.empty(1, dtype=torch.int64, device=device)
@@ -2336,7 +2340,13 @@ def load_magi2_base_dit(
             reader.load(model, resolved_tier, _base_checkpoint_key)
         except BaseException as exc:
             error = exc
-        agree_on_read_success(error, "MAGI-2 NVFP4", device, group, status_buf=vote)
+        agree_on_read_success(
+            error,
+            "MAGI-2 GPTQ" if gptq else "MAGI-2 NVFP4",
+            device,
+            group,
+            status_buf=vote,
+        )
         return model
     plan = _base_read_plan(model, weights, shard)
 
@@ -3068,7 +3078,10 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
                 layerwise
                 and (
                     tier.is_hopper_fp8
-                    or (tier.expert_fmt == "nvfp4" and sp.ulysses_world_size == 1)
+                    or (
+                        tier.expert_fmt in ("gptq_int4", "nvfp4")
+                        and sp.ulysses_world_size == 1
+                    )
                 )
             )
         ):
@@ -3082,6 +3095,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         pack_experts = (
             layerwise
             and not grouped_fp8
+            and not (tier and tier.expert_fmt == "gptq_int4")
             and not current_platform.is_npu()
             and is_cuda_sm(9)
             and sp.ulysses_world_size < 8

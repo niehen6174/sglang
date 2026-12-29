@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read packed MAGI-2 experts or stream native BF16 heads into the same host layout."""
+"""Load packed MAGI-2 Base experts and their dense and router weights."""
 
 from __future__ import annotations
 
@@ -55,13 +55,14 @@ def _decode_dense(
         dest[sl].copy_(values.reshape(-1, k))
 
 
-class Magi2Nvfp4Checkpoint:
+class Magi2PackedCheckpoint:
     def __init__(self, files, shard, device):
         self.files = files.copy()
         self.stack = ExitStack()
         self.handles = {}
         self.rows = slice(*shard.row_range) if shard.row_range else slice(None)
         self.total = shard.num_heads * shard.num_experts
+        self.shard = shard
         self.device = device
         self.stream_heads = shard.ep_size == 1
         self.compute = (
@@ -80,7 +81,7 @@ class Magi2Nvfp4Checkpoint:
 
     def _read(self, key, *, shape, dtype, sharded=False):
         if key not in self.files:
-            raise ValueError(f"Missing MAGI-2 NVFP4 tensor {key}")
+            raise ValueError(f"Missing MAGI-2 packed tensor {key}")
         handle = self._file(key)
         src = handle.get_slice(key)
         scalar = not shape and src.get_shape() in ([], [1])
@@ -128,6 +129,34 @@ class Magi2Nvfp4Checkpoint:
             return q, sf, alpha
         return tuple(t.to(self.compute, non_blocking=True) for t in (q, sf, alpha))
 
+    def _gptq_experts(self, prefix, experts):
+        # Unlike NVFP4, GPTQ stores one entire routing head per leading row.
+        n, d, i = (
+            experts.num_experts_per_head,
+            experts.head_dim,
+            experts.intermediate_size,
+        )
+        if (n, d, i) != (256, 512, 2048):
+            raise ValueError("Unsupported MAGI-2 GPTQ expert dimensions")
+        rows = self.shard.row_range
+        heads = slice(rows[0] // n, rows[1] // n) if rows else slice(None)
+        packed = []
+        for name, m, k in (("w13", n * 2 * i, d), ("w2", n * d, i)):
+            for suffix, shape, dtype in (
+                ("q", (m, k // 2), "U8"),
+                ("s", (k // 64, m), "BF16"),
+                ("z", (k // 64, m), "U8"),
+            ):
+                t = self._read(
+                    f"{prefix}experts.{name}_{suffix}",
+                    shape=(self.shard.num_heads, *shape),
+                    dtype=dtype,
+                )[heads]
+                packed.append(
+                    t if self.stream_heads else t.to(self.compute, non_blocking=True)
+                )
+        return tuple(packed)
+
     def _experts(self, prefix, experts):
         i, d = experts.intermediate_size, experts.head_dim
         packed = []
@@ -154,6 +183,9 @@ class Magi2Nvfp4Checkpoint:
             model.blocks[idx].mlp.moe_mlp.experts._maybe_release_bf16_weights(True)
         model.to_empty(device=self.device)
         model.post_load_weights()
+        read_experts = (
+            self._gptq_experts if tier.expert_fmt == "gptq_int4" else self._experts
+        )
         with self.stack:
             for target, dest in model.state_dict().items():
                 if ".moe_mlp.experts." in target:
@@ -176,12 +208,12 @@ class Magi2Nvfp4Checkpoint:
             for idx, block in enumerate(model.blocks):
                 packed = None
                 if idx in model.config.moe_layers:
-                    packed = self._experts(
+                    packed = read_experts(
                         f"block.layers.{idx}.mlp.moe_mlp.", block.mlp.moe_mlp.experts
                     )
-                model.apply_tier_to_block(idx, tier, nvfp4_weights=packed)
+                model.apply_tier_to_block(idx, tier, packed_experts=packed)
             if self.files:
                 raise ValueError(
-                    f"Unexpected MAGI-2 NVFP4 tensors: {sorted(self.files)[:4]}"
+                    f"Unexpected MAGI-2 packed tensors: {sorted(self.files)[:4]}"
                 )
         return model.eval().requires_grad_(False)

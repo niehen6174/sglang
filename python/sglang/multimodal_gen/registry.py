@@ -892,7 +892,7 @@ def _is_magi2_base_model(model_path: str) -> bool:
     if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
         return False
     gate_up = re.compile(
-        r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.W_gate_up(?:\.comfy_quant)?"
+        r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.(?:W_gate_up(?:\.comfy_quant)?|experts\.w13_q)"
     )
     return any(gate_up.fullmatch(key) for key in index["weight_map"])
 
