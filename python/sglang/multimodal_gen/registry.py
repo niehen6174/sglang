@@ -773,9 +773,9 @@ def get_model_info(
     # External packages can map checkpoints without a model_index.json.
     load_external_model_package()
 
-    # Detect quantized models and fallback to diffusers
+    # A local MAGI-2 index takes precedence over quantization hints in the HF cache path.
     is_quantized = any(q in model_path.lower() for q in ["-4bit", "-awq", "-gptq"])
-    if is_quantized and backend != Backend.DIFFUSERS:
+    if is_quantized and not _is_magi2_base_model(model_path):
         logger.info(
             "Detected a quantized model format ('%s'). "
             "The native sglang-diffusion engine currently only supports BF16/FP16. "
