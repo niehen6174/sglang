@@ -9,8 +9,6 @@ from contextlib import ExitStack
 import torch
 from safetensors import safe_open
 
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
-
 
 def _untile(scales: torch.Tensor, k: int) -> torch.Tensor:
     # cuBLAS scale tiles store 128 rows x 4 blocks in [32, 4, 4] order.
@@ -183,16 +181,8 @@ class Magi2PackedCheckpoint:
         # Keep zero-length parameters for the same released-weight contract as BF16 loading.
         for idx in model.config.moe_layers:
             model.blocks[idx].mlp.moe_mlp.experts._maybe_release_bf16_weights(True)
-        # On multi-GPU SM120 the reader receives a CPU load target. Share
-        # checkpoint views across ranks and stream only the local GPTQ heads.
-        mapped_gptq = (
-            tier.expert_fmt == "gptq_int4"
-            and self.device.type == "cpu"
-            and self.shard.ep_size > 1
-            and is_cuda_cap(12, 0, self.compute)
-        )
+        mapped_gptq = tier.expert_fmt == "gptq_int4" and self.device.type == "cpu"
         if mapped_gptq:
-            self.stream_heads = True
             model.layerwise_prefer_mapped = True
         model.to_empty(device=self.device)
         model.post_load_weights()

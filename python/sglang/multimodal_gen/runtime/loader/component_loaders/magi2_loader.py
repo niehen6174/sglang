@@ -23,7 +23,7 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Qwen3_5TextConfig
 
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap, is_cuda_sm
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_sm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2BaseConfig,
@@ -2254,6 +2254,18 @@ def _load_npu_blocks(
     return model.eval().requires_grad_(False)
 
 
+def _gptq_placement(model, budget: int) -> tuple[bool, bool]:
+    # The meta model already contains only the local rank's router and expert rows.
+    dense = packed = 0
+    for name, tensor in model.state_dict().items():
+        if ".moe_mlp.experts." in name:
+            # 64 INT4 codes, one BF16 scale and one byte zero point.
+            packed += tensor.numel() // 64 * 35
+        else:
+            dense += tensor.nbytes
+    return dense > budget, dense + packed > budget
+
+
 def load_magi2_base_dit(
     *,
     component_path: str,
@@ -2263,6 +2275,7 @@ def load_magi2_base_dit(
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
+    auto_gptq_offload: bool = False,
     quantization: str | None = None,
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
@@ -2389,7 +2402,17 @@ def load_magi2_base_dit(
         if not packed:
             plan = _base_read_plan(model, weights, shard, tp_widths=tp_widths)
 
+        budget = None
+        if gptq and device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(device)
+            limit = int(total * torch.cuda.get_per_process_memory_fraction(device))
+            available = min(free, limit - torch.cuda.memory_reserved(device))
+            # Reserve 32 GiB for activations and scratch (~31 GiB at 720p/126f).
+            budget = torch.tensor(available - (32 << 30), device=vote_device)
+
     if packed:
+        if budget is not None and vote_group is not None:
+            dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=vote_group)
         logger.info(
             "[magi2] loading packed experts (tier=%s, EP %d/%d)",
             resolved_tier.name,
@@ -2407,7 +2430,14 @@ def load_magi2_base_dit(
                 Magi2PackedCheckpoint,
             )
 
+            stream_heads = True
+            if budget is not None:
+                offload_dense, stream_heads = _gptq_placement(model, budget.item())
+                if auto_gptq_offload and offload_dense:
+                    device = torch.device("cpu")
             reader = Magi2PackedCheckpoint(weights, shard, device)
+            if gptq:
+                reader.stream_heads = stream_heads
             reader.load(model, resolved_tier, _base_checkpoint_key)
         except BaseException as exc:
             error = exc
@@ -3146,27 +3176,19 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
-        sm120_gptq_ep = (
-            tier is not None
-            and tier.expert_fmt == "gptq_int4"
-            and sp.ulysses_world_size in (2, 4)
-            and is_cuda_cap(12, 0)
-        )
-        if sm120_gptq_ep and not layerwise:
-            raise ValueError("SM120 multi-GPU GPTQ requires DiT layerwise offload")
+        gptq = tier is not None and tier.expert_fmt == "gptq_int4"
+        auto_gptq = gptq and server_args.explicit_residency_mode(component_name) is None
         grouped_fp8 = tier is not None and tier.expert_fmt == "grouped_fp8"
         if (
             tier is not None
             and tier.quantizes_weights
+            and not auto_gptq
             and not (
                 layerwise
                 and (
                     tier.is_hopper_fp8
-                    or sm120_gptq_ep
-                    or (
-                        tier.expert_fmt in ("gptq_int4", "nvfp4")
-                        and sp.ulysses_world_size == 1
-                    )
+                    or gptq
+                    or (tier.expert_fmt == "nvfp4" and sp.ulysses_world_size == 1)
                 )
             )
         ):
@@ -3180,7 +3202,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         pack_experts = (
             layerwise
             and not grouped_fp8
-            and not (tier and tier.expert_fmt == "gptq_int4")
+            and not gptq
             and not current_platform.is_npu()
             and is_cuda_sm(9)
             and tp * sp.ulysses_world_size < 8
@@ -3216,18 +3238,34 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if hybrid is not None and quantization == "mxfp8":
             # A whole-model CPU move would undo the permanent block placement.
             self._native_load_manages_placement = True
-        return load_magi2_base_dit(
+        model = load_magi2_base_dit(
+            auto_gptq_offload=auto_gptq,
             hybrid_residency=hybrid,
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
             ep_group=ep_group,
             device=self.target_device(
-                server_args.should_start_component_on_cpu(component_name)
+                not auto_gptq
+                and server_args.should_start_component_on_cpu(component_name)
             ),
             pack_experts=pack_experts,
             tier_spec=tier,
             quantization=quantization,
         )
+        if auto_gptq:
+            if model.layerwise_prefer_mapped:
+                server_args.set_auto_residency_mode(component_name, LAYERWISE_OFFLOAD)
+                selected = server_args.layerwise_offload_components or []
+                if not layerwise and server_args.component_residency is None:
+                    server_args.layerwise_offload_components = [
+                        *selected,
+                        component_name,
+                    ]
+            else:
+                server_args.require_component_resident(
+                    component_name, feature_name="MAGI-2 GPTQ"
+                )
+        return model
 
 
 class Magi2PreviewDiTLoader(_Magi2WeightsLoader):

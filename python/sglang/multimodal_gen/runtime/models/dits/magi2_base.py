@@ -198,12 +198,9 @@ class Magi2BaseTierSpec:
             )
 
             cap = cuda_device_capability(None if device.type == "cpu" else device)
-            if top_k != 8 or not (
-                (cap == (9, 0) and ep_size in (1, 4, 8))
-                or (cap == (12, 0) and ep_size in (1, 2, 4))
-            ):
+            if top_k != 8 or cap not in ((9, 0), (12, 0)):
                 raise ValueError(
-                    "GPTQ INT4 requires Hopper EP1/4/8 or SM120 EP1/2/4 with top-8 routing"
+                    "GPTQ INT4 requires Hopper or SM120 with top-8 routing"
                 )
             if envs.SGLANG_MAGI2_SM103_FP8_MOE:
                 raise ValueError(
