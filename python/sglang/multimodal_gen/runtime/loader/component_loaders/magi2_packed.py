@@ -9,6 +9,8 @@ from contextlib import ExitStack
 import torch
 from safetensors import safe_open
 
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
 
 def _untile(scales: torch.Tensor, k: int) -> torch.Tensor:
     # cuBLAS scale tiles store 128 rows x 4 blocks in [32, 4, 4] order.
@@ -181,13 +183,24 @@ class Magi2PackedCheckpoint:
         # Keep zero-length parameters for the same released-weight contract as BF16 loading.
         for idx in model.config.moe_layers:
             model.blocks[idx].mlp.moe_mlp.experts._maybe_release_bf16_weights(True)
+        # On multi-GPU SM120 the reader receives a CPU load target. Share
+        # checkpoint views across ranks and stream only the local GPTQ heads.
+        mapped_gptq = (
+            tier.expert_fmt == "gptq_int4"
+            and self.device.type == "cpu"
+            and self.shard.ep_size > 1
+            and is_cuda_cap(12, 0, self.compute)
+        )
+        if mapped_gptq:
+            self.stream_heads = True
+            model.layerwise_prefer_mapped = True
         model.to_empty(device=self.device)
         model.post_load_weights()
         read_experts = (
             self._gptq_experts if tier.expert_fmt == "gptq_int4" else self._experts
         )
         with self.stack:
-            for target, dest in model.state_dict().items():
+            for target, dest in model.state_dict(keep_vars=mapped_gptq).items():
                 if ".moe_mlp.experts." in target:
                     continue
                 key = checkpoint_key(target)
@@ -202,9 +215,13 @@ class Magi2PackedCheckpoint:
                     router = ".moe_mlp.router." in key
                     shape = (self.total, *dest.shape[1:]) if router else dest.shape
                     dtype = {torch.float32: "F32", torch.bfloat16: "BF16"}[dest.dtype]
-                    dest.copy_(
-                        self._read(key, shape=shape, dtype=dtype, sharded=router)
-                    )
+                    source = self._read(key, shape=shape, dtype=dtype, sharded=router)
+                    if mapped_gptq:
+                        if source.shape != dest.shape or source.dtype != dest.dtype:
+                            raise ValueError(f"Mapped weight mismatch for {key}")
+                        dest.set_(source)
+                    else:
+                        dest.copy_(source)
             for idx, block in enumerate(model.blocks):
                 packed = None
                 if idx in model.config.moe_layers:

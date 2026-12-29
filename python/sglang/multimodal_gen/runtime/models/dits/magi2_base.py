@@ -200,10 +200,10 @@ class Magi2BaseTierSpec:
             cap = cuda_device_capability(None if device.type == "cpu" else device)
             if top_k != 8 or not (
                 (cap == (9, 0) and ep_size in (1, 4, 8))
-                or (cap == (12, 0) and ep_size == 1)
+                or (cap == (12, 0) and ep_size in (1, 2, 4))
             ):
                 raise ValueError(
-                    "GPTQ INT4 requires Hopper EP1/4/8 or single-GPU SM120 with top-8 routing"
+                    "GPTQ INT4 requires Hopper EP1/4/8 or SM120 EP1/2/4 with top-8 routing"
                 )
             if envs.SGLANG_MAGI2_SM103_FP8_MOE:
                 raise ValueError(
@@ -3365,6 +3365,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     """One pre-packed request. Only the narrow velocity rows are gathered."""
 
     layer_names = ["blocks"]
+    layerwise_prefer_mapped = False
     _bcg_readonly_inputs = (
         "plan_cos",
         "plan_sin",
@@ -3619,12 +3620,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         block.attention.attn_bf16_steps = int(tier.attn_bf16_steps)
         if isinstance(block.mlp, _Dense):
-            # Bound the 98,304-wide activation on single-GPU Blackwell.
-            block.mlp.chunk_rows = (
-                16384
-                if tier.expert_fmt in ("nvfp4", "gptq_int4") and self.size == 1
-                else 0
-            )
+            # Bound the 98,304-wide activation on each streaming rank.
+            stream_dense = (
+                tier.expert_fmt in ("nvfp4", "gptq_int4") and self.size == 1
+            ) or (tier.expert_fmt == "gptq_int4" and self.layerwise_prefer_mapped)
+            block.mlp.chunk_rows = 16384 if stream_dense else 0
         n_lin = 0
         if tier.linear_fp8 and not keep_bf16:
             n_lin = _quantize_block_linears(

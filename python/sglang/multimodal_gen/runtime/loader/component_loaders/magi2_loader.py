@@ -23,7 +23,7 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Qwen3_5TextConfig
 
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_sm
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap, is_cuda_sm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2BaseConfig,
@@ -2389,8 +2389,14 @@ def load_magi2_base_dit(
         )
         reader = Magi2PackedCheckpoint(weights, shard, device)
         group = ep_group if shard.ep_size > 1 else None
+        # Loading on CPU still needs a CUDA status buffer for the NCCL group.
+        vote_device = (
+            reader.compute
+            if group is not None and dist.get_backend(group) == dist.Backend.NCCL
+            else device
+        )
         vote = (
-            torch.empty(1, dtype=torch.int64, device=device)
+            torch.empty(1, dtype=torch.int64, device=vote_device)
             if group is not None
             else None
         )
@@ -2402,7 +2408,7 @@ def load_magi2_base_dit(
         agree_on_read_success(
             error,
             "MAGI-2 GPTQ" if gptq else "MAGI-2 NVFP4",
-            device,
+            vote_device,
             group,
             status_buf=vote,
         )
@@ -3134,6 +3140,14 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+        sm120_gptq_ep = (
+            tier is not None
+            and tier.expert_fmt == "gptq_int4"
+            and sp.ulysses_world_size in (2, 4)
+            and is_cuda_cap(12, 0)
+        )
+        if sm120_gptq_ep and not layerwise:
+            raise ValueError("SM120 multi-GPU GPTQ requires DiT layerwise offload")
         grouped_fp8 = tier is not None and tier.expert_fmt == "grouped_fp8"
         if (
             tier is not None
@@ -3142,6 +3156,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
                 layerwise
                 and (
                     tier.is_hopper_fp8
+                    or sm120_gptq_ep
                     or (
                         tier.expert_fmt in ("gptq_int4", "nvfp4")
                         and sp.ulysses_world_size == 1

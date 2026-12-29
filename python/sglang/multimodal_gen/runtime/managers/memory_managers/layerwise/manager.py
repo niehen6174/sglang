@@ -563,6 +563,8 @@ class LayerwiseOffloadManager:
         device with no host copy, so there is nothing here to host.
         """
         totals, mapped = self._layer_byte_totals(layer_groups)
+        if getattr(self.model, "layerwise_prefer_mapped", False):
+            return mapped_weights._shared_pool_hosting(totals, mapped), 0
         if host_copies_are_redundant():
             hosting = mapped_weights._shared_pool_hosting(totals, mapped)
             logger.info(
