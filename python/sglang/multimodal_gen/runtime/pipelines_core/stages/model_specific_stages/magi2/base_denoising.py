@@ -922,6 +922,11 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         elif isinstance(sampler, Magi2EulerScheduler):
             dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
+        if server_args.tp_size > 1 and (
+            self._cache_dit_requested_for_batch(batch)
+            or batch.sampling_params.quality == "exact"
+        ):
+            raise ValueError("MAGI-2 DiT TP requires non-exact BF16 with Cache-DiT off")
         self._maybe_enable_cache_dit(len(times), batch)
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)

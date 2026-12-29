@@ -414,6 +414,19 @@ def _rope(coords, bands):
     return phase.cos(), phase.sin()
 
 
+def _tp_group():
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_tp_group,
+        model_parallel_is_initialized,
+    )
+
+    if model_parallel_is_initialized():
+        group = get_tp_group()
+        if group.world_size > 1:
+            return group
+    return None
+
+
 def _linear(in_dim, out_dim, modalities=1):
     return Magi2ModalityLinear(in_dim, out_dim, num_modality=modalities).bfloat16()
 
@@ -1029,9 +1042,13 @@ class _Attention(nn.Module):
         self.layer_idx = layer_idx
         self.size, self.rank = size, rank
         self.dim = cfg.head_dim
-        self.num_heads = cfg.num_attention_heads
-        self.num_kv_heads = cfg.num_query_groups
-        h, g = cfg.num_attention_heads, cfg.num_query_groups
+        self.tp_group = _tp_group()
+        self.tp_size = self.tp_group.world_size if self.tp_group is not None else 1
+        # Each TP rank owns complete GQA groups before Ulysses exchanges heads.
+        if cfg.num_query_groups % (self.tp_size * size):
+            raise ValueError("MAGI-2 TP x Ulysses must divide the KV head count")
+        self.num_heads = h = cfg.num_attention_heads // self.tp_size
+        self.num_kv_heads = g = cfg.num_query_groups // self.tp_size
         c = cfg.hidden_size
         self.widths = (h * self.dim, g * self.dim, g * self.dim)
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
@@ -1069,6 +1086,13 @@ class _Attention(nn.Module):
         self.linear_qkv._register_load_state_dict_pre_hook(
             self._reset_qkv_grouped_on_load
         )
+
+    def _project_output(self, gated, ids):
+        if isinstance(gated, tuple):
+            partial = self.linear_proj.forward_prequant_fp8(gated[0], gated[1], ids)
+        else:
+            partial = self.linear_proj(gated, ids)
+        return self.tp_group.all_reduce(partial) if self.tp_size > 1 else partial
 
     def _eval_gate(
         self,
@@ -1873,7 +1897,7 @@ class _Attention(nn.Module):
             out_full = out_local
         gate = self._eval_gate(x, ids, apply_sigmoid=True)
         gated = (out_full[perm].float() * gate.unsqueeze(-1)).bfloat16().flatten(1)
-        return self.linear_proj(gated, ids)
+        return self._project_output(gated, ids)
 
     def _attend(
         self,
@@ -2698,8 +2722,8 @@ class _Attention(nn.Module):
             perm = None
         ordered = (
             self.dim == 128
-            and self.num_heads == 64
-            and self.num_kv_heads == 8
+            and self.num_heads * self.tp_size == 64
+            and self.num_kv_heads * self.tp_size == 8
             # Keep SM120 on the tested unpacked QKV layout. The other ordered
             # reductions and Ulysses packing have separate numerical contracts.
             and _ordered_cuda(x, single_rank_qkv=self.size == 1)
@@ -2739,11 +2763,7 @@ class _Attention(nn.Module):
                     **attn_kwargs,
                 )
                 if gated is not None:
-                    if isinstance(gated, tuple):
-                        return self.linear_proj.forward_prequant_fp8(
-                            gated[0], gated[1], ids
-                        )
-                    return self.linear_proj(gated, ids)
+                    return self._project_output(gated, ids)
         else:
             attn_kwargs = {"has_nonvideo": has_nonvideo}
 
@@ -2857,25 +2877,30 @@ class _Attention(nn.Module):
                 .bfloat16()
                 .flatten(1)
             )
-        return self.linear_proj(gated, ids)
+        return self._project_output(gated, ids)
 
 
 class _Dense(nn.Module):
     def __init__(self, cfg, modalities):
         super().__init__()
-        c, f = cfg.hidden_size, cfg.dense_intermediate_size
+        self.tp_group = _tp_group()
+        self.tp_size = self.tp_group.world_size if self.tp_group is not None else 1
+        c, f = cfg.hidden_size, cfg.dense_intermediate_size // self.tp_size
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
         self.gate_up_proj = _linear(c, 2 * f, modalities)
         self.down_proj = _linear(f, c, modalities)
 
     def forward(self, x, ids):
         x = _pre_norm(self.pre_norm, x, ids)
-        return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
+        out = _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
+        return self.tp_group.all_reduce(out) if self.tp_size > 1 else out
 
 
 class _MoE(nn.Module):
     def __init__(self, cfg, group):
         super().__init__()
+        self.tp_group = _tp_group()
+        self.tp_size = self.tp_group.world_size if self.tp_group is not None else 1
         self.unchunked = False
         c, mid = cfg.hidden_size, cfg.split_merge_intermediate_size
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=3).float()
@@ -2901,6 +2926,30 @@ class _MoE(nn.Module):
         self.modality_gate_up_proj = _linear(c, 2 * specific, 3)
         self.modality_down_proj = _linear(specific, c, 3)
 
+    def _tp_token_shard(self, x, ids):
+        # TP peers hold identical input tokens. EP spans TP x SP and needs
+        # each token exactly once, with equal all-to-all counts on all ranks.
+        rows = math.ceil(len(x) / self.tp_size)
+        lo = self.tp_group.rank_in_group * rows
+        hi = lo + rows
+        x = x[lo:hi]
+        pad = rows - len(x)
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
+        if ids is None or ids.numel() == 1:
+            return x, ids
+        local_ids = ids[lo:hi]
+        runs = []
+        for start, count, tag in modality_runs(ids):
+            first, last = max(lo, start), min(hi, start + count)
+            if first < last:
+                runs.append((first - lo, last - first, tag))
+        if pad:
+            local_ids = F.pad(local_ids, (0, pad))
+            runs.append((rows - pad, pad, 0))
+        register_modality_runs(local_ids, runs)
+        return x, local_ids
+
     def _forward_parts(
         self,
         x,
@@ -2911,6 +2960,9 @@ class _MoE(nn.Module):
         nonvideo_spans: tuple[tuple[int, int], ...] | None = None,
     ):
         x = _pre_norm(self.pre_norm, x, ids)
+        if self.tp_size > 1:
+            token_count = len(x)
+            x, ids = self._tp_token_shard(x, ids)
         share_fp8 = (
             self.split_linear._can_run_fp8(x)
             and self.shared_gate_up_proj._can_run_fp8(x)
@@ -2976,6 +3028,9 @@ class _MoE(nn.Module):
             if isinstance(routed, tuple)
             else self.merge_linear(routed, ids)
         )
+        if self.tp_size > 1:
+            local = merged + (shared + specific)
+            return self.tp_group.all_gather(local, dim=0)[:token_count], None, None
         return merged, shared, specific
 
     def _forward_with_mode(
@@ -2994,7 +3049,7 @@ class _MoE(nn.Module):
             video_prefix_len=video_prefix_len,
             nonvideo_spans=nonvideo_spans,
         )
-        return merged + (shared + specific)
+        return merged if shared is None else merged + (shared + specific)
 
     def forward(
         self,
@@ -3276,8 +3331,12 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = cfg.num_attention_heads
         self.num_channels_latents = cfg.num_channels_latents
         self.group = ep_group
-        self.size = dist.get_world_size(ep_group) if ep_group is not None else 1
-        self.rank = dist.get_rank(ep_group) if ep_group is not None else 0
+        if _tp_group() is not None:
+            from sglang.multimodal_gen.runtime.distributed import get_sp_group
+
+            self.group = get_sp_group().ulysses_group
+        self.size = dist.get_world_size(self.group) if self.group is not None else 1
+        self.rank = dist.get_rank(self.group) if self.group is not None else 0
         if cfg.num_query_groups % self.size:
             raise ValueError("MAGI-2 Ulysses size must divide the KV head count")
         width = cfg.hidden_size * cfg.num_stream
