@@ -1037,7 +1037,7 @@ def test_qwen_tp_stage_forward_cache_and_error_sync(monkeypatch):
             hidden = inputs["inputs_embeds"]
             return hidden * 2.0
 
-    monkeypatch.setattr(encoding, "get_sp_group", lambda: tls.group)
+    monkeypatch.setattr(encoding, "get_tp_sp_group", lambda: tls.group)
     monkeypatch.setattr(encoding, "get_local_torch_device", lambda: torch.device("cpu"))
 
     def _fake_prompt_inputs(_tok, prompt, _groups=(), **_kw):

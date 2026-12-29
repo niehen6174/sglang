@@ -37,7 +37,7 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEConfig,
     Magi2VideoVAEConfig,
 )
-from sglang.multimodal_gen.runtime.distributed import get_sp_group
+from sglang.multimodal_gen.runtime.distributed import get_sp_group, get_tp_sp_group
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     DIRECT_IO_ALIGN,
     agree_on_read_success,
+    checkpoint_metadata_check,
     open_for_read,
     page_cache_is_hot,
     read_safetensors_header,
@@ -552,8 +553,51 @@ class _BaseTensorReadSpec(msgspec.Struct, frozen=True):
     sharded: bool
 
 
+def _tp_projections(model):
+    # Values are per-rank row widths within each modality. An empty tuple
+    # denotes a row-parallel output projection (slice the input columns).
+    widths = {}
+    for i, block in enumerate(model.blocks):
+        attn = block.attention
+        prefix = f"blocks.{i}."
+        widths[prefix + "attention.linear_qkv.weight"] = attn.widths
+        widths[prefix + "attention.linear_g.weight"] = (attn.num_heads,)
+        widths[prefix + "attention.sinks"] = (attn.num_heads,)
+        widths[prefix + "attention.linear_proj.weight"] = ()
+        if i not in model.config.moe_layers:
+            f = block.mlp.down_proj.in_features
+            widths[prefix + "mlp.gate_up_proj.weight"] = (f, f)
+            widths[prefix + "mlp.down_proj.weight"] = ()
+    return widths
+
+
+def _load_tp_projections(plan, state, widths, tp):
+    rank, size = tp.rank_in_group, tp.world_size
+    for filename, specs in list(plan.items()):
+        local = [s for s in specs if s.target in widths]
+        if not local:
+            continue
+        plan[filename] = [s for s in specs if s.target not in widths]
+        if not plan[filename]:
+            del plan[filename]
+        with safe_open(filename, framework="pt", device="cpu") as handle:
+            for spec in local:
+                dest = state.pop(spec.target)
+                full = handle.get_tensor(spec.source)
+                parts = widths[spec.target]
+                if not parts:
+                    dest.copy_(full.chunk(size, dim=1)[rank])
+                    continue
+                full = full.unflatten(0, (-1, size * sum(parts)))
+                shards = full.split([size * n for n in parts], dim=1)
+                for out, src in zip(
+                    dest.unflatten(0, (-1, sum(parts))).split(parts, dim=1), shards
+                ):
+                    out.copy_(src.chunk(size, dim=1)[rank])
+
+
 def _base_read_plan(
-    model: Magi2BaseDiT, path: str, shard: Magi2ExpertShard
+    model: Magi2BaseDiT, path: str, shard: Magi2ExpertShard, *, tp_widths=None
 ) -> dict[str, list[_BaseTensorReadSpec]]:
     """Validate all headers in parallel against the meta model and capture byte ranges."""
     weights = _read_weight_map(path)
@@ -589,6 +633,9 @@ def _base_read_plan(
             shape = list(tensor.shape)
             if rows is not None:
                 shape[0] *= shard.ep_size
+            if tp_widths and target in tp_widths:
+                axis = 0 if tp_widths[target] else 1
+                shape[axis] *= model.blocks[0].attention.tp_size
             dtype = dtype_names[tensor.dtype]
             entry = header.get(source)
             if entry is None:
@@ -2305,7 +2352,11 @@ def load_magi2_base_dit(
                 "MAGI-2 ModelSlim requires Ascend 950 and unpacked experts without BF16 projection prefetch"
             )
         return _load_base_mx(model, path, shard, offline, device)
-    plan = _base_read_plan(model, path, shard)
+    tp = model.blocks[0].attention.tp_group
+    tp_widths = _tp_projections(model) if tp is not None else None
+    tp_cpu_group = get_tp_sp_group().cpu_group if tp is not None else None
+    with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+        plan = _base_read_plan(model, path, shard, tp_widths=tp_widths)
 
     use_fast = (
         quant_device.type == "cuda"
@@ -2502,6 +2553,10 @@ def load_magi2_base_dit(
     model.post_load_weights()
     state = model.state_dict()
     num_tensors = len(state)
+    if tp is not None:
+        # Every rank must finish its local slices before EP broadcasts start.
+        with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+            _load_tp_projections(plan, state, tp_widths, tp)
     use_cpu_parallel = (
         device.type == "cpu"
         and not pack_experts
@@ -3015,15 +3070,17 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             raise ValueError(
                 "MAGI-2 base requires BF16 with FP32 adapters, norms and routing"
             )
-        if server_args.tp_size != 1 or server_args.ring_degree != 1:
-            raise ValueError("MAGI-2 base currently requires TP=1 and ring_degree=1")
         sp = get_sp_group()
+        tp = server_args.tp_size
+        ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
-            sp.ulysses_world_size,
+            tp * sp.ulysses_world_size,
         ):
-            raise ValueError("MAGI-2 base requires EP size equal to Ulysses size")
+            raise ValueError("MAGI-2 base requires EP size equal to TP x Ulysses")
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
+        if tp > 1 and tier is not None:
+            raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
@@ -3045,7 +3102,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             and not grouped_fp8
             and not current_platform.is_npu()
             and is_cuda_sm(9)
-            and sp.ulysses_world_size < 8
+            and tp * sp.ulysses_world_size < 8
         )
         hybrid = None
         if current_platform.is_npu() and layerwise:
@@ -3082,7 +3139,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             hybrid_residency=hybrid,
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
-            ep_group=sp.ulysses_group,
+            ep_group=ep_group,
             device=self.target_device(
                 server_args.should_start_component_on_cpu(component_name)
             ),
