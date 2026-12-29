@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import msgspec
 import torch
@@ -151,6 +152,7 @@ class Magi2BaseTierSpec:
     attn_bf16_steps: int = 0
     bf16x3_router: bool = False
     moe_w4a16_bypass: bool = False
+    nvfp4_activation: Literal["mixed", "w4a4", "w4a16"] = "mixed"
 
     @property
     def quantizes_weights(self) -> bool:
@@ -190,6 +192,49 @@ class Magi2BaseTierSpec:
                     "moe_bf16_nonvideo_bypass; use expert_fmt='fp8' instead"
                 )
             return
+        if self.expert_fmt == "gptq_int4":
+            from sglang.kernels.ops.diffusion.common.platform import (
+                cuda_device_capability,
+            )
+
+            cap = cuda_device_capability(None if device.type == "cpu" else device)
+            if top_k != 8 or not (
+                (cap == (9, 0) and ep_size in (1, 4, 8))
+                or (cap == (12, 0) and ep_size == 1)
+            ):
+                raise ValueError(
+                    "GPTQ INT4 requires Hopper EP1/4/8 or single-GPU SM120 with top-8 routing"
+                )
+            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
+                raise ValueError(
+                    "GPTQ INT4 and lazy FP8 experts are mutually exclusive"
+                )
+            return
+        if self.expert_fmt == "nvfp4":
+            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
+            if torch.version.hip or top_k != 8:
+                raise ValueError("NVFP4 experts require NVIDIA CUDA and top-8 routing")
+            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
+                raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
+            sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
+            if sm120:
+                if ep_size != 1:
+                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
+
+                return
+            if device.type != "cuda" or ep_size != 4:
+                raise ValueError("Resident NVFP4 experts require CUDA EP4")
+            from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_blackwell import (
+                magi2_blackwell_fp4_supported,
+            )
+
+            if not magi2_blackwell_fp4_supported(device):
+                raise ValueError(
+                    "NVFP4 experts require SM100/103 and FlashInfer CuTe DSL"
+                )
+            return
         if self.expert_fmt != "grouped_fp8":
             return
         from sglang.kernels.ops.diffusion.common.platform import (
@@ -227,12 +272,17 @@ def _base_tiers() -> dict[str, Magi2BaseTierSpec]:
         keep_mm_layers_bf16=True, keep_bf16_modalities=_NON_VIDEO_MODALITIES
     )
     tier = Magi2BaseTierSpec
+    nvfp4 = dict(expert_fmt="nvfp4", bf16x3_router=True, **nonvideo)
     presets = (
         tier("bf16_lossless", prefer_ranked_in_high=False),
         tier("bf16_high", prefer_ranked_in_high=False),
         tier("fp8_experts", expert_fmt="grouped_fp8"),
         tier("fp8_experts_sm90", expert_fmt="grouped_fp8"),
         tier("fp8_experts_fast", expert_fmt="grouped_fp8", bf16x3_router=True),
+        tier("gptq_int4", expert_fmt="gptq_int4"),
+        tier("nvfp4_cost", **nvfp4),
+        tier("nvfp4_w4a4", nvfp4_activation="w4a4", **nvfp4),
+        tier("nvfp4_w4a16", nvfp4_activation="w4a16", **nvfp4),
         tier(
             "fp8_mxfp8attn",
             **nonvideo,
@@ -2889,8 +2939,18 @@ class _Dense(nn.Module):
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
         self.gate_up_proj = _linear(c, 2 * f, modalities)
         self.down_proj = _linear(f, c, modalities)
+        self.chunk_rows = 0
 
     def forward(self, x, ids):
+        if not self.chunk_rows or len(x) <= self.chunk_rows:
+            return self._forward_dense(x, ids)
+        out = torch.empty_like(x)
+        for start in range(0, len(x), self.chunk_rows):
+            sl = slice(start, start + self.chunk_rows)
+            out[sl] = self._forward_dense(x[sl], ids[sl] if ids.numel() > 1 else ids)
+        return out
+
+    def _forward_dense(self, x, ids):
         x = _pre_norm(self.pre_norm, x, ids)
         out = _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
         return self.tp_group.all_reduce(out) if self.tp_size > 1 else out
@@ -3425,7 +3485,9 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 module.clear_weight_cache()
                 experts = module.experts
                 if experts.has_bf16_weights():
-                    if experts._mxfp4_hip_weights is not None:
+                    if experts._blackwell_fp4 is not None:
+                        experts.quantize_experts_nvfp4(release_bf16=False)
+                    elif experts._mxfp4_hip_weights is not None:
                         experts.quantize_experts_mxfp4(release_bf16=False)
                     elif experts._fp8_hip_weights is not None:
                         experts.quantize_experts_fp8(
@@ -3492,6 +3554,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         tier: Magi2BaseTierSpec | str,
         *,
         release_bf16: bool = True,
+        packed_experts: tuple[torch.Tensor, ...] | None = None,
     ) -> int:
         """Apply a ``Magi2BaseTierSpec`` (or tier name) to a single materialized block in place."""
         if isinstance(tier, str):
@@ -3555,6 +3618,13 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             "bf16" if keep_attn_bf16 else resolve_magi2_attn_format(tier.attn_fmt)
         )
         block.attention.attn_bf16_steps = int(tier.attn_bf16_steps)
+        if isinstance(block.mlp, _Dense):
+            # Bound the 98,304-wide activation on single-GPU Blackwell.
+            block.mlp.chunk_rows = (
+                16384
+                if tier.expert_fmt in ("nvfp4", "gptq_int4") and self.size == 1
+                else 0
+            )
         n_lin = 0
         if tier.linear_fp8 and not keep_bf16:
             n_lin = _quantize_block_linears(
@@ -3567,6 +3637,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         if isinstance(block.mlp, _MoE):
             block.mlp.moe_mlp.prefer_ranked_in_high = tier.prefer_ranked_in_high
+            block.mlp.moe_mlp.nvfp4_activation = tier.nvfp4_activation
             block.mlp.moe_mlp.w8a16_nonvideo_bypass = tier.moe_w8a16_bypass
             block.mlp.moe_mlp.w4a16_nonvideo_bypass = tier.moe_w4a16_bypass
             block.mlp.moe_mlp.bf16_nonvideo_bypass = tier.moe_bf16_nonvideo_bypass
@@ -3595,6 +3666,20 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                         release_bf16=release,
                         grouped=fmt == "grouped_fp8",
                         use_hip_asm=fmt == "hip_fp8" or (fmt == "fp8" and not w8a16),
+                    )
+                elif fmt == "gptq_int4":
+                    from sglang.kernels.ops.diffusion.quantization.magi2_gptq import (
+                        Magi2GptqExperts,
+                    )
+
+                    if packed_experts is None:
+                        raise ValueError(
+                            "GPTQ INT4 requires prequantized expert weights at load time"
+                        )
+                    experts._gptq_int4 = Magi2GptqExperts(packed_experts)
+                elif fmt == "nvfp4":
+                    experts.quantize_experts_nvfp4(
+                        release_bf16=release, packed=packed_experts
                     )
                 elif fmt == "hip_a8w4":
                     experts.quantize_experts_mxfp4(release_bf16=release)
