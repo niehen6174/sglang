@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
+    Magi2MultiHeadExperts,
     Magi2MultiHeadMoE,
     Magi2MultiHeadRouter,
 )
@@ -209,6 +210,31 @@ def _moe():
 
 def _request(quality):
     return SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestMagi2UnfusedCombine(unittest.TestCase):
+    @torch.no_grad()
+    def test_expert_id_order(self):
+        """The small contribution must survive cancellation regardless of top-k order."""
+        experts = Magi2MultiHeadExperts(
+            num_heads=1,
+            num_experts_per_head=3,
+            head_dim=128,
+            intermediate_size=16,
+            fp32_combine=True,
+        ).to(device="cuda", dtype=torch.bfloat16)
+        # SwiGLU7(7, 0) rounds to 7 in BF16. The first two experts cancel.
+        experts.w13_weight.zero_()[:, 0, 0] = 7
+        experts.w2.zero_()[:, :, 0] = 1
+        experts.w2[1].neg_()
+        tokens = torch.ones(1025, 128, device="cuda", dtype=torch.bfloat16)
+        ids = torch.tensor([0, 1, 2], device="cuda").expand(len(tokens), -1)
+        weights = torch.tensor([1.0, 1.0, 2**-28], device="cuda").expand_as(ids)
+        expected = torch.full_like(tokens, 7 * 2**-28)
+        for order in ([0, 1, 2], [0, 2, 1], [2, 1, 0]):
+            out = experts(tokens, ids[:, order], weights[:, order])
+            self.assertTrue(torch.equal(out, expected))
 
 
 @unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
