@@ -3365,7 +3365,6 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     """One pre-packed request. Only the narrow velocity rows are gathered."""
 
     layer_names = ["blocks"]
-    layerwise_prefer_mapped = False
     _bcg_readonly_inputs = (
         "plan_cos",
         "plan_sin",

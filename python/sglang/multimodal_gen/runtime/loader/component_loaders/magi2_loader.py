@@ -37,7 +37,11 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEConfig,
     Magi2VideoVAEConfig,
 )
-from sglang.multimodal_gen.runtime.distributed import get_sp_group, get_tp_sp_group
+from sglang.multimodal_gen.runtime.distributed import (
+    get_sp_group,
+    get_tp_sp_group,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -2357,10 +2361,19 @@ def load_magi2_base_dit(
         return _load_base_mx(model, path, shard, offline, device)
     tp = model.blocks[0].attention.tp_group
     tp_widths = _tp_projections(model) if tp is not None else None
-    tp_cpu_group = get_tp_sp_group().cpu_group if tp is not None else None
+    # EP spans TP × Ulysses even when TP is off. Use the CPU group so a
+    # failed GPU allocation does not prevent a rank from reporting the error.
+    vote_group = None
+    vote_device = torch.device("cpu")
+    if shard.ep_size > 1 and dist.is_initialized():
+        vote_group = (
+            get_tp_sp_group().cpu_group if model_parallel_is_initialized() else ep_group
+        )
+        if dist.get_backend(vote_group) != dist.Backend.GLOO:
+            vote_device = current_platform.get_local_torch_device()
     nvfp4 = resolved_tier is not None and resolved_tier.expert_fmt == "nvfp4"
     gptq = resolved_tier is not None and resolved_tier.expert_fmt == "gptq_int4"
-    with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+    with checkpoint_metadata_check(vote_device, vote_group):
         weights = _read_weight_map(path)
         if gptq != any(key.endswith(".moe_mlp.experts.w13_q") for key in weights):
             raise ValueError(
@@ -2377,31 +2390,24 @@ def load_magi2_base_dit(
             plan = _base_read_plan(model, weights, shard, tp_widths=tp_widths)
 
     if packed:
-        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
-            Magi2PackedCheckpoint,
-        )
-
         logger.info(
             "[magi2] loading packed experts (tier=%s, EP %d/%d)",
             resolved_tier.name,
             shard.ep_rank,
             shard.ep_size,
         )
-        reader = Magi2PackedCheckpoint(weights, shard, device)
-        group = ep_group if shard.ep_size > 1 else None
-        # Loading on CPU still needs a CUDA status buffer for the NCCL group.
-        vote_device = (
-            reader.compute
-            if group is not None and dist.get_backend(group) == dist.Backend.NCCL
-            else device
-        )
         vote = (
             torch.empty(1, dtype=torch.int64, device=vote_device)
-            if group is not None
+            if vote_group is not None
             else None
         )
         error = None
         try:
+            from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+                Magi2PackedCheckpoint,
+            )
+
+            reader = Magi2PackedCheckpoint(weights, shard, device)
             reader.load(model, resolved_tier, _base_checkpoint_key)
         except BaseException as exc:
             error = exc
@@ -2409,7 +2415,7 @@ def load_magi2_base_dit(
             error,
             "MAGI-2 GPTQ" if gptq else "MAGI-2 NVFP4",
             vote_device,
-            group,
+            vote_group,
             status_buf=vote,
         )
         return model
@@ -2611,7 +2617,7 @@ def load_magi2_base_dit(
     num_tensors = len(state)
     if tp is not None:
         # Every rank must finish its local slices before EP broadcasts start.
-        with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+        with checkpoint_metadata_check(vote_device, vote_group):
             _load_tp_projections(plan, state, tp_widths, tp)
     use_cpu_parallel = (
         device.type == "cpu"
