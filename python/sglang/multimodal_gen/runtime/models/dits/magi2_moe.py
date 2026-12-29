@@ -853,7 +853,15 @@ class Magi2MultiHeadExperts(nn.Module):
                 values[part] = F.linear(activation.to(tokens.dtype), w2[expert])
                 start += count
             probs = weights[head::n].flatten()[order]
-            out[:, head].index_add_(0, rows, values.float() * probs[:, None])
+            # Invert the expert-major permutation. Sorting each token's positions
+            # gives expert ID order without competing CUDA index_add_ updates.
+            positions = torch.empty_like(order)
+            positions[order] = torch.arange(order.numel(), device=order.device)
+            for choice in positions.view(-1, ids.size(1)).sort(dim=1).values.T:
+                out[:, head].add_(
+                    values.index_select(0, choice).float()
+                    * probs.index_select(0, choice)[:, None]
+                )
         return out.view_as(tokens).to(tokens.dtype)
 
     @torch._dynamo.disable()
