@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     DIRECT_IO_ALIGN,
     agree_on_read_success,
+    checkpoint_metadata_check,
     open_for_read,
     page_cache_is_hot,
     read_safetensors_header,
@@ -633,9 +634,8 @@ def _base_read_plan(
             if rows is not None:
                 shape[0] *= shard.ep_size
             if tp_widths and target in tp_widths:
-                shape[0 if tp_widths[target] else 1] *= model.blocks[
-                    0
-                ].attention.tp_size
+                axis = 0 if tp_widths[target] else 1
+                shape[axis] *= model.blocks[0].attention.tp_size
             dtype = dtype_names[tensor.dtype]
             entry = header.get(source)
             if entry is None:
@@ -2354,7 +2354,9 @@ def load_magi2_base_dit(
         return _load_base_mx(model, path, shard, offline, device)
     tp = model.blocks[0].attention.tp_group
     tp_widths = _tp_projections(model) if tp is not None else None
-    plan = _base_read_plan(model, path, shard, tp_widths=tp_widths)
+    tp_cpu_group = get_tp_sp_group().cpu_group if tp is not None else None
+    with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+        plan = _base_read_plan(model, path, shard, tp_widths=tp_widths)
 
     use_fast = (
         quant_device.type == "cuda"
@@ -2552,7 +2554,9 @@ def load_magi2_base_dit(
     state = model.state_dict()
     num_tensors = len(state)
     if tp is not None:
-        _load_tp_projections(plan, state, tp_widths, tp)
+        # Every rank must finish its local slices before EP broadcasts start.
+        with checkpoint_metadata_check(torch.device("cpu"), tp_cpu_group):
+            _load_tp_projections(plan, state, tp_widths, tp)
     use_cpu_parallel = (
         device.type == "cpu"
         and not pack_experts

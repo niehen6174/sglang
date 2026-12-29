@@ -345,6 +345,8 @@ class Magi2BasePipelineConfig(PipelineConfig):
         if server_args.tp_size > 1 and (
             not current_platform.is_cuda()
             or server_args.attention_backend not in (None, "fa")
+            or (server_args.component_attention_backends or {}).get("transformer")
+            not in (None, "fa")
             or server_args.tp_size * server_args.ulysses_degree != server_args.num_gpus
         ):
             raise ValueError("MAGI-2 TP requires CUDA FA and TP x Ulysses = num_gpus")
