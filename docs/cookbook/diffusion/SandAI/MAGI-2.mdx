@@ -15,27 +15,30 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+
+Install from source to pick up MAGI-2 Base support. If you already have a checkout with MAGI-2 Base, skip the clone and run the commands for your GPU from the repository root.
+
+```bash Get SGLang from main
+git clone --depth 1 --branch main https://github.com/sgl-project/sglang.git
+cd sglang
+```
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-```bash Install directly from PR #62561
+```bash Install SGLang Diffusion
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
+uv pip install --prerelease=allow -e "python[diffusion]"
 export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
-Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Build the HIP kernels for MI350X and MI355X from the same checkout.
 
-```bash Build from PR #62561
-git init sglang-magi2
-cd sglang-magi2
-git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
-git checkout --detach FETCH_HEAD
+```bash Build the HIP kernels and install SGLang
 python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
 (cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
 cp python/pyproject_other.toml python/pyproject.toml
@@ -104,7 +107,7 @@ Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video upd
 
 ## 4. Choose a hardware configuration
 
-Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
+Start with one Ulysses rank per GPU on a single node. The picker uses this layout by default and generates the launch command and matching JSON. Use the following configurations for a 720p clip.
 
 <table>
   <thead><tr><th>GPUs</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 tier</th><th>FP8 resident layers</th></tr></thead>
@@ -120,6 +123,16 @@ Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses
 - **Hopper** needs a Triton build with Hopper Gluon support for FP8 experts. On four H200s, layers stream from host memory. Run once with caching off, then enable W8-S5 for Balanced or Fast.
 - **AMD gfx950** uses AITER. Keep all 40 DiT layers resident with either quantized profile. On four MI355Xs, use `--num-gpus 4 --ulysses-degree 4` and check memory on your inputs. The [eight-GPU timings](#text-to-video-with-audio) apply only to MI355X with eight ranks.
 - **B200 and MI350X** have launch commands but no measured results on this page. Check memory and speed on your own inputs.
+
+### Optional tensor parallelism on NVIDIA GPUs
+
+For MAGI-2 Base, choose **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Advanced topology**, keep Ring at 1 and set Tensor parallel × Ulysses to the GPU count. Expert parallelism (EP) uses the same GPUs in all three layouts.
+
+- **SP4 + EP4** (default) `--num-gpus 4 --tp-size 1 --ulysses-degree 4`
+- **TP2 × SP2 + EP4** `--num-gpus 4 --tp-size 2 --ulysses-degree 2`
+- **TP4 + EP4** `--num-gpus 4 --tp-size 4 --ulysses-degree 1`
+
+Keep SP4 for 10-second clips on four H200s. In one 720p text-to-video run with audio and 16 steps, SP4 took 511 s, TP2 × SP2 took 527 s and TP4 took 559 s with 12, 19 and 17 resident layers respectively. TP changes the reduction order and can change the output. Use TP 1 for exact comparisons, quantized weights, Sol attention or Cache-DiT.
 
 ### Single-GPU BF16 with FlashAttention
 
@@ -504,4 +517,4 @@ The three-image examples use different inputs across machines. On the B300 examp
 
 A separate four-H200 **HTTP** check took 518.56 s with BF16 and 227.28 s with Sol D2 for a first-frame dialogue clip. This measures submission through completion polling and excludes the file download.
 
-See [MAGI-2 optimization](https://github.com/sgl-project/sglang/blob/6a10b48e052d6288810cdd89620b26d1775bc483/docs/docs/sglang-diffusion/magi2-optimization.mdx) for attention, expert kernels, communication and cache schedules.
+See [MAGI-2 optimization](/docs/sglang-diffusion/magi2-optimization) for attention, expert kernels, communication and cache schedules.
