@@ -96,7 +96,7 @@ Select weights at server startup and set `quality` on each request.
 
 - **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. Use it to check a port against the original implementation with identical inputs.
 - **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
-- **`high`** allows approximate execution. Use it with FP8 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
+- **`high`** allows approximate execution. Use it with FP8, NVFP4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
 
 <Warning>
 Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video updates and can change the output even on a BF16 server. For speech, listen for missing words, late starts and lip sync. For references, check identity and motion as well as sharpness.
@@ -262,6 +262,17 @@ sglang serve --model-path "$MODEL_PATH" \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
   --host 127.0.0.1 --port 30000
 ```
+
+**Optional NVFP4 experts on four B300s or B200s.** Use the resident DiT command above with FlashInfer CuTe DSL and `quality="high"`. Replace `fp8_experts_fast` with one of these values at startup. All three share the same packed expert weights.
+
+- `nvfp4_cost` uses BF16 for the first two steps and for audio and text throughout. Later video steps use FP4.
+- `nvfp4_w4a4` uses FP4 throughout, including audio and text. Check speech quality before deployment.
+- `nvfp4_w4a16` uses BF16 throughout. Budget additional workspace for this mode.
+
+Choose one Base checkpoint per model directory. Keep the text encoder and codecs from [checkpoint preparation](#prepare-the-checkpoint).
+
+- With `sand-ai/MAGI-2`, the loader quantizes routed experts from BF16 one block at a time.
+- For [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4/tree/95c0f349df0df9356a58e0f1babaa47ace4782fa), use a fresh `MODEL_PATH` and replace the Base download command with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`. The loader detects the Comfy NVFP4 metadata, repacks each rank's experts without requantization, and decodes packed dense projections to BF16. Those projections retain the checkpoint's quantization error. Use the official weights for BF16 reference runs.
 
 ```bash 4x B300 — Exact BF16 offline smoke check (2s 720p)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

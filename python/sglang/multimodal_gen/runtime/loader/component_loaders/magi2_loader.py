@@ -553,10 +553,9 @@ class _BaseTensorReadSpec(msgspec.Struct, frozen=True):
 
 
 def _base_read_plan(
-    model: Magi2BaseDiT, path: str, shard: Magi2ExpertShard
+    model: Magi2BaseDiT, weights: dict[str, str], shard: Magi2ExpertShard
 ) -> dict[str, list[_BaseTensorReadSpec]]:
     """Validate all headers in parallel against the meta model and capture byte ranges."""
-    weights = _read_weight_map(path)
     state = model.state_dict()
     targets = {_base_checkpoint_key(k): k for k in state}
     missing = sorted(targets.keys() - weights.keys())
@@ -2305,7 +2304,26 @@ def load_magi2_base_dit(
                 "MAGI-2 ModelSlim requires Ascend 950 and unpacked experts without BF16 projection prefetch"
             )
         return _load_base_mx(model, path, shard, offline, device)
-    plan = _base_read_plan(model, path, shard)
+    weights = _read_weight_map(path)
+    if any(key.endswith(".comfy_quant") for key in weights):
+        if resolved_tier is None or resolved_tier.expert_fmt != "nvfp4":
+            raise ValueError(
+                "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
+                "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
+            )
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_nvfp4 import (
+            Magi2Nvfp4Checkpoint,
+        )
+
+        logger.info(
+            "[magi2] loading packed NVFP4 experts (tier=%s, EP %d/%d)",
+            resolved_tier.name,
+            shard.ep_rank,
+            shard.ep_size,
+        )
+        reader = Magi2Nvfp4Checkpoint(weights, shard, device)
+        return reader.load(model, resolved_tier, _base_checkpoint_key)
+    plan = _base_read_plan(model, weights, shard)
 
     use_fast = (
         quant_device.type == "cuda"

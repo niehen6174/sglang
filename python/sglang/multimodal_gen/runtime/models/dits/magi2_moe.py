@@ -413,7 +413,7 @@ class Magi2MultiHeadRouter(nn.Module):
         topk_weights = topk_weights * self.route_scale
         return topk_ids.to(torch.int32), topk_weights
 
-    def route_ranked(self, tokens: torch.Tensor):
+    def route_ranked(self, tokens: torch.Tensor, *, with_ranks: bool = True):
         """Fused routing returns local IDs, weights, ranks and expert counts."""
         if not (
             tokens.is_cuda
@@ -433,7 +433,7 @@ class Magi2MultiHeadRouter(nn.Module):
             self.route_norm,
             ROUTE_NORM_EPS,
             torch.int32,
-            with_ranks=True,
+            with_ranks=with_ranks,
         )
 
     def route_base_ranked(
@@ -610,6 +610,7 @@ class Magi2MultiHeadExperts(nn.Module):
         )
         # Both ranked backends consume the same rowwise FP8 matrices.
         self.grouped_fp8 = False
+        self._blackwell_fp4 = None
         self._fp8_cache = None
         if envs.SGLANG_MAGI2_SM103_FP8_MOE and self._supports_grouped_fp8():
             self._fp8_cache = DerivedWeight()
@@ -682,6 +683,7 @@ class Magi2MultiHeadExperts(nn.Module):
             and self.w13_weight.numel() == 0
             and (
                 self._w13_q is not None
+                or self._blackwell_fp4 is not None
                 or self._fp8_hip_weights is not None
                 or self._mxfp4_hip_weights is not None
             )
@@ -1171,6 +1173,7 @@ class Magi2MultiHeadExperts(nn.Module):
     def clear_quant_cache(self) -> None:
         """Drop quantized expert weight caches while leaving BF16 weights intact."""
         self.grouped_fp8 = False
+        self._blackwell_fp4 = None
         self._fp8_cache = None
         self._w13_q = self._w13_s = self._w2_q = self._w2_s = None
         self._fp8_hip_weights = None
@@ -1200,6 +1203,31 @@ class Magi2MultiHeadExperts(nn.Module):
             self.w2 = nn.Parameter(
                 torch.empty(0, dtype=torch.bfloat16, device=dev), requires_grad=False
             )
+
+    @torch.no_grad()
+    def quantize_experts_nvfp4(
+        self,
+        *,
+        release_bf16: bool = True,
+        packed: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_blackwell import (
+            Magi2BlackwellFp4Experts,
+            quantize_magi2_experts_nvfp4,
+        )
+
+        if packed is None:
+            self._prepare_to_quantize()
+            packed = quantize_magi2_experts_nvfp4(self.w13_weight, self.w2)
+        self._blackwell_fp4 = Magi2BlackwellFp4Experts(
+            packed=packed,
+            num_heads=self.num_heads,
+            num_experts_per_head=self.num_experts_per_head,
+            head_dim=self.head_dim,
+            intermediate_size=self.intermediate_size,
+            w4a16_early_steps=2,
+        )
+        self._maybe_release_bf16_weights(release_bf16)
 
     @torch.no_grad()
     def quantize_experts_fp8(
@@ -1399,6 +1427,7 @@ class Magi2MultiHeadMoE(nn.Module):
         # Opt-in zero-extra-weight-VRAM OCP MXFP4 W4A16 MoE expert bypass for
         # non-video (audio + text) tokens when hip_a8w4 is active.
         self.w4a16_nonvideo_bypass = False
+        self.nvfp4_activation = "mixed"
         # Opt-in exact BF16 MoE expert bypass for non-video tail tokens when FP8/MX
         # experts are active on ROCm and BF16 expert weights are retained in HBM.
         # Falls back to W4A16 / W8A16 when BF16 weights were released.
@@ -1406,6 +1435,8 @@ class Magi2MultiHeadMoE(nn.Module):
 
     def _nonvideo_bypass_mode(self) -> str | None:
         """Return ``'bf16'``, ``'w4a16'``, ``'w8a16'``, or ``None`` for non-video bypass."""
+        if self.experts._blackwell_fp4 is not None:
+            return "w4a16" if self.nvfp4_activation == "mixed" else None
         if self.bf16_nonvideo_bypass and self.experts.has_bf16_weights():
             return "bf16"
         if self.w4a16_nonvideo_bypass and self.experts._mxfp4_hip_weights is not None:
@@ -1594,7 +1625,11 @@ class Magi2MultiHeadMoE(nn.Module):
                     return routed, shared, specific
                 if self._can_overlap_nccl(hidden_states.device):
                     return self._forward_nccl(
-                        hidden_states, gather_beside, scatter_beside
+                        hidden_states,
+                        gather_beside,
+                        scatter_beside,
+                        chunk_tails[0],
+                        chunk_ranges[0],
                     )
 
         if (
@@ -1708,12 +1743,16 @@ class Magi2MultiHeadMoE(nn.Module):
             and dist.get_backend(self.ep_group) == dist.Backend.NCCL
         )
 
-    def _forward_nccl(self, x, gather_beside, scatter_beside):
+    def _forward_nccl(self, x, gather_beside, scatter_beside, tail_start, tail_ranges):
         # Drop each staging allocation before starting the next large operation.
         recv, shared = _nccl_exchange_beside(
             self._pack_gather(x), self.ep_group, gather_beside
         )
-        out = self._run_local_experts(self._unpack_gather(recv))
+        out = self._run_local_experts(
+            self._unpack_gather(recv),
+            _resolved_tail_start=tail_start,
+            _resolved_tail_ranges=tail_ranges,
+        )
         del recv
         recv, specific = _nccl_exchange_beside(
             self._pack_scatter(out), self.ep_group, scatter_beside
@@ -2220,6 +2259,27 @@ class Magi2MultiHeadMoE(nn.Module):
         """Fused routing and grouped expert GEMMs, or None for the unfused path.
         Same math in bf16 with fp32 accumulation, but not the summation order of
         ``fused_experts``, so only requests that allow lossless run it."""
+        fp4 = self.experts._blackwell_fp4
+        if fp4 is not None:
+            if not request_allows("high"):
+                raise ValueError("NVFP4 experts require quality='high'")
+            routed = self.router.route_ranked(owned, with_ranks=False)
+            if routed is None:
+                ids, weights = self.router(owned)
+                routed = ids.int(), weights
+            if self.nvfp4_activation != "mixed":
+                return fp4(flat, *routed, early_step=self.nvfp4_activation == "w4a16")
+            # A resolved zero denotes an audio-only step or an all-nonvideo EP chunk.
+            if _resolved_tail_start == 0 and _resolved_tail_ranges is None:
+                _resolved_tail_ranges = ((0, owned.shape[0]),)
+            step = get_forward_context().current_timestep
+            return fp4(
+                flat,
+                *routed,
+                early_step=step is not None and 0 <= step < fp4.w4a16_early_steps,
+                nonvideo_tail_start=_resolved_tail_start or w8a16_tail_start,
+                nonvideo_tail_ranges=_resolved_tail_ranges,
+            )
         if self.experts.fp32_combine:
             if self.use_grouped_base(owned):
                 if not (

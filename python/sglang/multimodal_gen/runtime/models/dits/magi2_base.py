@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import msgspec
 import torch
@@ -151,6 +152,7 @@ class Magi2BaseTierSpec:
     attn_bf16_steps: int = 0
     bf16x3_router: bool = False
     moe_w4a16_bypass: bool = False
+    nvfp4_activation: Literal["mixed", "w4a4", "w4a16"] = "mixed"
 
     @property
     def quantizes_weights(self) -> bool:
@@ -190,6 +192,20 @@ class Magi2BaseTierSpec:
                     "moe_bf16_nonvideo_bypass; use expert_fmt='fp8' instead"
                 )
             return
+        if self.expert_fmt == "nvfp4":
+            if device.type != "cuda" or torch.version.hip or ep_size != 4 or top_k != 8:
+                raise ValueError("NVFP4 experts require CUDA EP4 and top-8 routing")
+            from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_blackwell import (
+                magi2_blackwell_fp4_supported,
+            )
+
+            if not magi2_blackwell_fp4_supported(device):
+                raise ValueError(
+                    "NVFP4 experts require SM100/103 and FlashInfer CuTe DSL"
+                )
+            if envs.SGLANG_MAGI2_SM103_FP8_MOE:
+                raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
+            return
         if self.expert_fmt != "grouped_fp8":
             return
         from sglang.kernels.ops.diffusion.common.platform import (
@@ -227,12 +243,16 @@ def _base_tiers() -> dict[str, Magi2BaseTierSpec]:
         keep_mm_layers_bf16=True, keep_bf16_modalities=_NON_VIDEO_MODALITIES
     )
     tier = Magi2BaseTierSpec
+    nvfp4 = dict(expert_fmt="nvfp4", bf16x3_router=True, **nonvideo)
     presets = (
         tier("bf16_lossless", prefer_ranked_in_high=False),
         tier("bf16_high", prefer_ranked_in_high=False),
         tier("fp8_experts", expert_fmt="grouped_fp8"),
         tier("fp8_experts_sm90", expert_fmt="grouped_fp8"),
         tier("fp8_experts_fast", expert_fmt="grouped_fp8", bf16x3_router=True),
+        tier("nvfp4_cost", **nvfp4),
+        tier("nvfp4_w4a4", nvfp4_activation="w4a4", **nvfp4),
+        tier("nvfp4_w4a16", nvfp4_activation="w4a16", **nvfp4),
         tier(
             "fp8_mxfp8attn",
             **nonvideo,
@@ -3366,7 +3386,9 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 module.clear_weight_cache()
                 experts = module.experts
                 if experts.has_bf16_weights():
-                    if experts._mxfp4_hip_weights is not None:
+                    if experts._blackwell_fp4 is not None:
+                        experts.quantize_experts_nvfp4(release_bf16=False)
+                    elif experts._mxfp4_hip_weights is not None:
                         experts.quantize_experts_mxfp4(release_bf16=False)
                     elif experts._fp8_hip_weights is not None:
                         experts.quantize_experts_fp8(
@@ -3433,6 +3455,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         tier: Magi2BaseTierSpec | str,
         *,
         release_bf16: bool = True,
+        nvfp4_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> int:
         """Apply a ``Magi2BaseTierSpec`` (or tier name) to a single materialized block in place."""
         if isinstance(tier, str):
@@ -3508,6 +3531,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         if isinstance(block.mlp, _MoE):
             block.mlp.moe_mlp.prefer_ranked_in_high = tier.prefer_ranked_in_high
+            block.mlp.moe_mlp.nvfp4_activation = tier.nvfp4_activation
             block.mlp.moe_mlp.w8a16_nonvideo_bypass = tier.moe_w8a16_bypass
             block.mlp.moe_mlp.w4a16_nonvideo_bypass = tier.moe_w4a16_bypass
             block.mlp.moe_mlp.bf16_nonvideo_bypass = tier.moe_bf16_nonvideo_bypass
@@ -3536,6 +3560,10 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                         release_bf16=release,
                         grouped=fmt == "grouped_fp8",
                         use_hip_asm=fmt == "hip_fp8" or (fmt == "fp8" and not w8a16),
+                    )
+                elif fmt == "nvfp4":
+                    experts.quantize_experts_nvfp4(
+                        release_bf16=release, packed=nvfp4_weights
                     )
                 elif fmt == "hip_a8w4":
                     experts.quantize_experts_mxfp4(release_bf16=release)
@@ -3634,6 +3662,10 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             flags.append(step_i >= 3)
         thresholds: set[int] = set()
         for b in self.blocks:
+            if isinstance(b.mlp, _MoE):
+                fp4 = b.mlp.moe_mlp.experts._blackwell_fp4
+                if fp4 is not None and b.mlp.moe_mlp.nvfp4_activation == "mixed":
+                    thresholds.add(fp4.w4a16_early_steps)
             n_bf16 = b.attention.attn_bf16_steps
             if n_bf16 > 0 and (
                 b.attention._resolved_attn_format() not in ("bf16", "bf16_v3")
